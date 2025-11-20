@@ -4,9 +4,8 @@ from torch import nn
 from compressai.models.utils import update_registered_buffers, conv, deconv
 from compressai.entropy_models import GaussianConditional
 from compressai.models import CompressionModel, get_scale_table
-from compressai.ops import ste_round
+from compressai.ops import quantize_ste
 from compressai.layers import ResidualBlock, GDN, MaskedConv2d, conv3x3, ResidualBlockWithStride
-from deepspeed.profiling.flops_profiler import get_model_profile
 import torch.nn.functional as F
 from entropy_model import Hyperprior, CheckMaskedConv2d
 from torch.autograd import Variable
