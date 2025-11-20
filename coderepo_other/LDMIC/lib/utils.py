@@ -121,7 +121,7 @@ class StereoImageDataset(Dataset):
                 right_image_list.append(str(left_image_path).replace("leftImg8bit", 'rightImg8bit'))
                 disparity_list.append(str(left_image_path).replace("leftImg8bit", 'disparity'))
 
-        elif self.ds_name == 'instereo2k':
+        elif self.ds_name == 'instereo2K':
             path = self.path / self.ds_type
             if self.ds_type == "test":
                 folders = [f for f in path.iterdir() if f.is_dir()]

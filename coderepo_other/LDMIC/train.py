@@ -23,6 +23,7 @@ import wandb
 import os
 from tqdm import tqdm
 from pytorch_msssim import ms_ssim
+from lib.mydatapro import StereoImageDataset_memefficient as StereoImageDataset
 os.environ["WANDB_API_KEY"] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx" # write your own wandb id
 
 def compute_aux_loss(aux_list: List, backward=False):
@@ -279,9 +280,22 @@ def main(argv):
         random.seed(args.seed)
 
     # Warning, the order of the transform composition should be kept.
-    train_dataset = StereoImageDataset(ds_type='train', ds_name=args.data_name, root=args.dataset, crop_size=args.patch_size, resize=args.resize)
-    test_dataset = StereoImageDataset(ds_type='test', ds_name=args.data_name, root=args.dataset, crop_size=args.patch_size, resize=args.resize)
-
+    train_dataset = StereoImageDataset(
+        ds_type='train', 
+        ds_name=args.data_name, 
+        root=args.dataset, 
+        crop_size=args.patch_size, 
+        train_test_ratio=4,  # 训练测试比例 4:1
+        dataaug=True
+    )
+    test_dataset = StereoImageDataset(
+        ds_type='test', 
+        ds_name=args.data_name, 
+        root=args.dataset, 
+        crop_size=args.patch_size, 
+        train_test_ratio=4,
+        dataaug=False  # 测试集不需要数据增强
+    )
     device = "cuda" if args.cuda and torch.cuda.is_available() else "cpu"
     train_dataloader = DataLoader(train_dataset, batch_size=args.batch_size, num_workers=args.num_workers, 
         shuffle=True, pin_memory=(device == "cuda"))

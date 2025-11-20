@@ -1,5 +1,4 @@
 import os
-import __init__
 from PIL import Image, ImageDraw
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
@@ -9,7 +8,7 @@ from lib.utils import *
 
 
 class MultiCameraImageDataset_memheavy(Dataset):
-    def __init__(self, ds_type='train', ds_name='wildtrack', root='D:/researchdata', crop_size=(256, 256), num_camera=7, dir_num = 2,
+    def __init__(self, ds_type='train', ds_name='wildtrack', root='/home/zhanght2504/zhanght2504/researchdata', crop_size=(256, 256), num_camera=7, dir_num = 2,
                  train_test_ratio = 4, dataaug = True ,dataaug_alpha = 1.0, **kwargs):
         super().__init__()
         self.crop_size = crop_size
