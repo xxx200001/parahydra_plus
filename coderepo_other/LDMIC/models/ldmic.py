@@ -7,7 +7,7 @@ from compressai.models import CompressionModel, get_scale_table
 from compressai.ops import quantize_ste
 from compressai.layers import ResidualBlock, GDN, MaskedConv2d, conv3x3, ResidualBlockWithStride
 import torch.nn.functional as F
-from entropy_model import Hyperprior, CheckMaskedConv2d
+from models.entropy_model import Hyperprior, CheckMaskedConv2d
 from torch.autograd import Variable
 from math import exp
 import os
