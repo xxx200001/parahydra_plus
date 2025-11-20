@@ -71,7 +71,7 @@ class Hyperprior(CompressionModel):
         z = self.hyper_encoder(y)
         _, z_likelihoods = self.entropy_bottleneck(z)
         z_offset = self.entropy_bottleneck._get_medians()
-        z_hat = ste_round(z - z_offset) + z_offset
+        z_hat = quantize_ste(z - z_offset) + z_offset
         params = self.hyper_decoder(z_hat)
         if out_z:
             return params, z_likelihoods, z_hat

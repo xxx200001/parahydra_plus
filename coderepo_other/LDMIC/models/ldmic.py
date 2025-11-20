@@ -188,7 +188,7 @@ class LDMIC(nn.Module):
         _, y_right_likelihoods = self.gaussian_conditional(y_right, right_scales_hat, means=right_means_hat)
 
 
-        y_left_ste, y_right_ste = ste_round(y_left - left_means_hat) + left_means_hat, ste_round(y_right - right_means_hat) + right_means_hat
+        y_left_ste, y_right_ste =quantize_ste(y_left - left_means_hat) + left_means_hat, quantize_ste(y_right - right_means_hat) + right_means_hat
         y_left, y_right = self.atten_3(y_left_ste, y_right_ste)
         y_left, y_right = self.atten_4(self.decoder_1(y_left), self.decoder_1(y_right))
         x_left_hat, x_right_hat = self.decoder_2(y_left), self.decoder_2(y_right)
@@ -517,7 +517,7 @@ class LDMIC_checkboard(nn.Module):
         scales_hat, means_hat = self.merge(scales_anchor, means_anchor, 
             scales_non_anchor, means_non_anchor)
         _, y_likelihoods = self.gaussian_conditional(y, scales=scales_hat, means=means_hat)
-        y_ste = ste_round(y-means_hat) + means_hat
+        y_ste = quantize_ste(y-means_hat) + means_hat
 
         return y_ste, {"y": y_likelihoods, "z": z_likelihoods}
 
@@ -765,7 +765,7 @@ class Multi_LDMIC(nn.Module):
         gaussian_params = self.entropy_parameters(torch.cat([params, ctx_params], 1))
         means_hat, scales_hat = gaussian_params.chunk(2, 1)
         _, y_likelihoods = self.gaussian_conditional(y, scales_hat, means=means_hat)
-        y_ste = ste_round(y-means_hat)+means_hat
+        y_ste = quantize_ste(y-means_hat)+means_hat
 
         y_ste = self.decoder_1(self.atten_3(y_ste, num_camera))
         x_hat = self.decoder_2(self.atten_4(y_ste, num_camera))
@@ -940,7 +940,7 @@ class Multi_LDMIC_checkboard(nn.Module):
         scales_hat, means_hat = self.merge(scales_anchor, means_anchor, 
             scales_non_anchor, means_non_anchor)
         _, y_likelihoods = self.gaussian_conditional(y, scales=scales_hat, means=means_hat)
-        y_ste = ste_round(y-means_hat)+means_hat
+        y_ste = quantize_ste(y-means_hat)+means_hat
 
         return y_ste, y_likelihoods, z_likelihoods
 
