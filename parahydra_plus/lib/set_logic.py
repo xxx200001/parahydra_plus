@@ -111,7 +111,7 @@ def set_model(args):
     net = None
     if args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
-    elif args.model_name == "LDMIC":
+    elif args.model_name == "LDMIC_checkboard":
         net = LDMIC_checkboard(N=args.N, M=args.M, num_camera=args.num_camera)
     return net
 
