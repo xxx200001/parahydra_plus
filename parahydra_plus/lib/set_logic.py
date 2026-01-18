@@ -2,7 +2,7 @@ import os
 from parahydra_plus.lib.utils import  parse_tuple_list,seed_worker,load_args_from_json,str2bool
 from parahydra_plus.lib.loss_func import Multi_MS_SSIM_Loss, Multi_MSE_Loss
 from parahydra_plus.lib.mydatapro import StereoImageDataset, MultiCameraImageDataset
-from parahydra_plus.models.LDMIC import LDMIC
+from parahydra_plus.models.LDMIC import LDMIC,LDMIC_checkboard
 import platform
 from torch.utils.data import Dataset, DataLoader
 import torch
@@ -111,8 +111,8 @@ def set_model(args):
     net = None
     if args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
-
-
+    elif args.model_name == "LDMIC":
+        net = LDMIC_checkboard(N=args.N, M=args.M, num_camera=args.num_camera)
     return net
 
 

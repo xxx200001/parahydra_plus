@@ -128,8 +128,6 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
         #* out_net 是一个字典
         out_criterion = criterion(out_net, d, args.lmbda)   #* criterion 计算主要损失（mse_loss 或 ms_ssim_loss）、bpp_loss、aux_loss
         
-        if(is_fail):
-            break
         
         out_criterion["loss"].backward()
         
@@ -181,7 +179,7 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
     
     # torch.cuda.empty_cache()    
     out = {"loss": loss.avg, 'rd_loss':rd_loss.avg, metric_name: metric_loss.avg, "bpp_loss": bpp_loss.avg, 
-            "aux_loss":aux_loss.avg, metric_dB_name: metric_dB.avg, "total_norm": total_norm_meter.avg, "para_weight_norm": para_weight_norm_meter.avg, "is_fail": is_fail,
+            "aux_loss":aux_loss.avg, metric_dB_name: metric_dB.avg, "total_norm": total_norm_meter.avg,  "is_fail": is_fail,
             "GPU_max_mem":max_mem}
 
     return out
@@ -365,8 +363,6 @@ def main_logic(args, command_str=None):
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, \
             total_norm : {train_loss["total_norm"]},  para_weight_norm : {train_loss["para_weight_norm"]}, Learning_rate: {current_lr}')
-        lr_scheduler.step(weight = train_loss["para_weight_norm"])
-        lr_scheduler_aux.step(weight = train_loss["para_weight_norm"])
         loss = train_loss["loss"]
         is_best = False
         if(args.use_eval):
