@@ -99,7 +99,6 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
     bpp_loss = AverageMeter('BppLoss', ':.4e')
     aux_loss = AverageMeter('AuxLoss', ':.4e')
     total_norm_meter = AverageMeter('total_norm', ':.4e')
-    para_weight_norm_meter = AverageMeter('para_weight_norm', ':.4e')
 
     print()
     print('Train epoch:', epoch)
@@ -168,7 +167,7 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
             iterator.set_postfix({
                 "Loss": loss.avg, 'RDLoss': rd_loss.avg, 'Bpp': bpp_loss.avg, args.metric: metric_loss.avg,
                 'Aux': aux_loss.avg, metric_dB_name: metric_dB.avg,
-                "total_norm": total_norm_meter.avg, "para_weight_norm": para_weight_norm_meter.avg,
+                "total_norm": total_norm_meter.avg,
             })
 
 
@@ -362,7 +361,7 @@ def main_logic(args, command_str=None):
 
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, \
-            total_norm : {train_loss["total_norm"]},  para_weight_norm : {train_loss["para_weight_norm"]}, Learning_rate: {current_lr}')
+            total_norm : {train_loss["total_norm"]},   Learning_rate: {current_lr}')
         loss = train_loss["loss"]
         is_best = False
         if(args.use_eval):
@@ -391,7 +390,7 @@ def main_logic(args, command_str=None):
         if(args.use_swanlab):
             swanlab.log({"train": {"loss": train_loss["loss"],"RDloss": train_loss["rd_loss"], metric_name: train_loss[metric_name], "bpp_loss": train_loss["bpp_loss"],
                         "aux_loss": train_loss["aux_loss"], metric_dB_name: train_loss[metric_dB_name], 
-                        "total_norm" : train_loss["total_norm"], "para_weight_norm" : train_loss["para_weight_norm"], "Learning rate" : current_lr, 
+                        "total_norm" : train_loss["total_norm"],  "Learning rate" : current_lr, 
                         "best_loss": best_loss,
                         }, }
             )            
