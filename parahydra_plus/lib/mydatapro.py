@@ -1,5 +1,4 @@
 import os
-import __init__
 from PIL import Image, ImageDraw
 from torch.utils.data import Dataset
 import torch

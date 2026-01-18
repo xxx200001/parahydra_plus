@@ -1,5 +1,6 @@
 #python train_multi.py --cuda --entropy_model MLIC_new_test --epochs 40 --num_camera 3 --dir_num 2
-from parahydra_plus.lib.main_logic import parse_args,main_logic
+from parahydra_plus.lib.main_logic import main_logic
+from parahydra_plus.lib.set_logic import parse_args
 import sys
 
 

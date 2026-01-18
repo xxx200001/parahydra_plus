@@ -6,19 +6,18 @@ import random
 import sys
 import platform
 import time
-import __init__
 
 
 import torch
 
 
-from lib.utils import get_gpu_name,set_seed,get_output_folder,save_args_to_json,\
+from parahydra_plus.lib.utils import get_gpu_name,set_seed,get_output_folder,save_args_to_json,\
 AverageMeter,save_checkpoint
 
-from lib.set_logic import sanitize_args,set_reorder,my_set_device,set_model,configure_optimizers,\
+from parahydra_plus.lib.set_logic import sanitize_args,set_reorder,my_set_device,set_model,configure_optimizers,\
 set_loss,load_my_model,set_metric,compute_aux_loss,set_datasets
 
-from lib.mygradient import gradient_scheduler,calgradient_L2
+from parahydra_plus.lib.mygradient import gradient_scheduler,calgradient_L2
 
 import numpy as np
 

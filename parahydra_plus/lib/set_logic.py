@@ -1,5 +1,4 @@
 import os
-import __init__
 from parahydra_plus.lib.utils import  parse_tuple_list,seed_worker,load_args_from_json,str2bool
 from parahydra_plus.lib.loss_func import Multi_MS_SSIM_Loss, Multi_MSE_Loss
 from parahydra_plus.lib.mydatapro import StereoImageDataset, MultiCameraImageDataset

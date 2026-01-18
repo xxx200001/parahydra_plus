@@ -10,13 +10,12 @@ from compressai.layers import GDN
 
 import torch.nn.functional as F
 import time
-from .entropy_model import Hyperprior, CheckMaskedConv2d
 from torch.autograd import Variable
 from math import exp
 from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.ckbd import compress_anchor, compress_nonanchor, decompress_anchor, decompress_nonanchor
 from parahydra_plus.lib.feature_fusion import JointContextTransfer
-from parahydra_plus.models.entropy_model import AutoRegressEntropy_model
+from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperprior, CheckMaskedConv2d
 
 
 class LDMIC(nn.Module):

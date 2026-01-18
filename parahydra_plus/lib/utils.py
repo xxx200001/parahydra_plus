@@ -1,5 +1,4 @@
 import os
-import __init__
 from pathlib import Path
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
@@ -10,8 +9,6 @@ import torchvision.transforms.functional as tf
 from typing import Dict
 from torch import Tensor
 import numpy as np
-import glob
-import cv2
 import json
 from PIL import Image
 import random
