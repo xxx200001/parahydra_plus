@@ -361,7 +361,7 @@ def main_logic(args, command_str=None):
 
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, \
-            total_norm : {train_loss["total_norm"]},   Learning_rate: {current_lr}')
+            Learning_rate: {current_lr}')
         loss = train_loss["loss"]
         is_best = False
         if(args.use_eval):
@@ -390,8 +390,7 @@ def main_logic(args, command_str=None):
         if(args.use_swanlab):
             swanlab.log({"train": {"loss": train_loss["loss"],"RDloss": train_loss["rd_loss"], metric_name: train_loss[metric_name], "bpp_loss": train_loss["bpp_loss"],
                         "aux_loss": train_loss["aux_loss"], metric_dB_name: train_loss[metric_dB_name], 
-                        "total_norm" : train_loss["total_norm"],  "Learning rate" : current_lr, 
-                        "best_loss": best_loss,
+                        "Learning rate" : current_lr, "best_loss": best_loss,
                         }, }
             )            
         if args.save:
