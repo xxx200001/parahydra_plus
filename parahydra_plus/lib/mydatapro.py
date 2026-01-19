@@ -7,7 +7,8 @@ from parahydra_plus.lib.mydatatransform import CutMix
 from pathlib import Path
 from parahydra_plus.lib.utils import MinimalCrop
 import numpy as np
-
+from torchvision.io import read_image, ImageReadMode
+import torchvision.transforms.functional as TF
 
 
 
@@ -33,7 +34,13 @@ class MultiCameraImageDataset(Dataset):
             self.crop = MinimalCrop(min_div=64)
         else:
             self.crop = None
-
+        if self.ds_type=="train":    #* ds_type == "train" 时，使用数据增强技术（随机裁剪、水平翻转、垂直翻转等）。
+            self.transform = transforms.Compose([transforms.ToTensor(), transforms.RandomCrop(self.crop_size), 
+                transforms.RandomHorizontalFlip(p=0.5), transforms.RandomVerticalFlip(p=0.5),]) 
+        elif self.force_crop: 
+            self.transform = transforms.Compose([transforms.ToTensor(),transforms.RandomCrop(self.crop_size)])
+        else:   #* ds_type == "test" 时，只进行张量转换.
+            self.transform = transforms.Compose([transforms.ToTensor()])
         print(f'Loaded {ds_type} dataset {ds_name} from {self.path}. Found {len(self.image_lists[0])} files.')
 
     def __len__(self):
@@ -45,37 +52,24 @@ class MultiCameraImageDataset(Dataset):
 
         对于每个索引，DataLoader 会调用 dataset.__getitem__(index) 获取对应的样本。
         """
-        if self.ds_type=="train":
-            #* transforms.ToTensor():将 frames 从形状 (H, W, C) 转换为 PyTorch 张量，形状为 (C, H, W)。同时将像素值从 [0, 255] 或 [0, 1] 归一化到 [0.0, 1.0]。
-            transform = transforms.Compose([transforms.ToTensor(), transforms.RandomCrop(self.crop_size),
-                transforms.RandomHorizontalFlip(p=0.5), transforms.RandomVerticalFlip(p=0.5)
-                ]) #* 分别以 50% 的概率对图像进行水平翻转和垂直翻转。
-            # self.transform = transforms.Compose([transforms.ToTensor(),transforms.CenterCrop(crop_size)])
-        elif self.force_crop: 
-            transform = transforms.Compose([transforms.ToTensor(),transforms.RandomCrop(self.crop_size)])
-        else: 
-            transform = transforms.Compose([transforms.ToTensor()])
-        image_list = [Image.open(self.image_lists[i][index]).convert('RGB') for i in range(self.num_camera)]
-        #* image_list 是一个长度为 self.num_camera 的列表，image_list[i] 是 self.image_lists[i][index] 所对应的那一张图像，使用Image.open().convert('RGB') 打开
-        if self.crop is not None:   #* 如果裁剪不为空，那就对image_list中的每一张图像进行裁剪；
-            image_list = [self.crop(image) for image in image_list]
-                #* image_list: (self.num_camera, H_crop, W_crop, 3)（逻辑上的形状，实际是一个列表）。
-        images = np.concatenate([np.asarray(image) for image in image_list], axis=-1)   #* np.concatenate(..., axis=-1) 将所有图像沿最后一个维度（通道维度）拼接。
 
+        # 用 torchvision 更快读取：返回 uint8, CHW, RGB
+        imgs = [read_image(self.image_lists[i][index], mode=ImageReadMode.RGB) for i in range(self.num_camera)]
+
+        # 你原来的 test 裁剪逻辑保持：MinimalCrop 还是吃 PIL，就临时转一下
+        if self.crop is not None:
+            imgs = [self.crop(x) for x in imgs]   # 直接 tensor 裁剪
+
+        # 转成 numpy(H,W,C) 以便保持你后面的 np.concatenate + transforms.ToTensor 流程不变
+        images = np.concatenate([x.permute(1, 2, 0).contiguous().numpy() for x in imgs], axis=-1)
+        
         #* image_list 是 一个长度为self.num_camera的列表，列表中的每一个元素的大小为(H_crop, W_crop, 3)
-        images = torch.chunk(transform(images), self.num_camera)
+        images = torch.chunk(self.transform(images), self.num_camera)
         #* image_list 是 一个长度为self.num_camera的列表，列表中的每一个元素的大小为(3， H_crop, W_crop)
         if(self.if_dataaug and self.ds_type == 'train'):
             images = self.data_aug(images)
         return images
 
-    def set_stage(self, stage):
-        if stage == 0:
-            print('Using (32, 32) crops')
-            self.crop = transforms.RandomCrop((32, 32))
-        elif stage == 1:
-            print('Using (28, 28) crops')
-            self.crop = transforms.RandomCrop((28, 28))
 
     def get_files(self):
         dataset_lists = [[] for i in range(self.num_camera)]   #* 这行代码创建了一个包含 num_camera 个空列表的列表，num_camera 默认为 7。每个空列表用于存储一个摄像头的图像路径。
@@ -156,6 +150,13 @@ class StereoImageDataset(Dataset):
             self.crop = MinimalCrop(min_div=64)
         else:
             self.crop = None
+        if self.ds_type=="train":    #* ds_type == "train" 时，使用数据增强技术（随机裁剪、水平翻转、垂直翻转等）。
+            self.transform = transforms.Compose([transforms.ToTensor(), transforms.RandomCrop(self.crop_size), 
+                transforms.RandomHorizontalFlip(p=0.5), transforms.RandomVerticalFlip(p=0.5),]) 
+        elif self.force_crop: 
+            self.transform = transforms.Compose([transforms.ToTensor(),transforms.RandomCrop(self.crop_size)])
+        else:   #* ds_type == "test" 时，只进行张量转换.
+            self.transform = transforms.Compose([transforms.ToTensor()])
 
         print(f'Loaded dataset from {self.path}. Found {len(self.image_lists[0])} files.')
         print(f'Using {len(self.image_lists)} cameras.')
@@ -192,24 +193,16 @@ class StereoImageDataset(Dataset):
             #* self.image_lists[i] 表示 摄像头i拍摄的所有图像的路径，是一个列表； self.image_lists[i][index] 就是摄像头i拍摄的第index个图像
             #* 每个图像都使用 PIL.Image.open 打开，并通过 .convert('RGB') 转换为 RGB 格式。
             #* 如果是测试集，加载所有 num_camera 个摄像头的图像。
-        if self.ds_type=="train":    #* ds_type == "train" 时，使用数据增强技术（随机裁剪、水平翻转、垂直翻转等）。
-            transform = transforms.Compose([transforms.ToTensor(), transforms.RandomCrop(self.crop_size), 
-                transforms.RandomHorizontalFlip(p=0.5), transforms.RandomVerticalFlip(p=0.5),]) 
-        elif self.force_crop: 
-            transform = transforms.Compose([transforms.ToTensor(),transforms.RandomCrop(self.crop_size)])
-        else:   #* ds_type == "test" 时，只进行张量转换.
-            transform = transforms.Compose([transforms.ToTensor()])
-        image_list = [Image.open(self.image_lists[i][index]).convert('RGB') for i in range(self.num_camera)]
-            
-        #* 至此，    image_list 是一个列表， 表示各个视点的第index张图像; image_list[i] 表示 第i个视点的第index张图像
-            
-        if self.crop is not None:   #* 如果裁剪不为空，那就对image_list中的每一张图像进行裁剪；
-            image_list = [self.crop(image) for image in image_list]
-        #* image_list 是 一个长度为self.num_camera的列表，列表中的每一个元素的大小为(H_crop, W_crop, 3)
-        images = np.concatenate([np.asarray(image) for image in image_list], axis=-1)   #* np.concatenate(..., axis=-1) 将所有图像沿最后一个维度（通道维度）拼接。
+
+        imgs = [read_image(self.image_lists[i][index], mode=ImageReadMode.RGB) for i in range(self.num_camera)]
+
+        # 你原来的 test 裁剪逻辑保持：MinimalCrop 还是吃 PIL，就临时转一下
+        if self.crop is not None:
+            imgs = [self.crop(x) for x in imgs]   # 直接 tensor 裁剪
+        images = np.concatenate([x.permute(1, 2, 0).contiguous().numpy() for x in imgs], axis=-1)   #* np.concatenate(..., axis=-1) 将所有图像沿最后一个维度（通道维度）拼接。
 
         #* image_list 是 一个长度为self.num_camera的列表，列表中的每一个元素的大小为(H_crop, W_crop, 3)
-        images = torch.chunk(transform(images), self.num_camera)
+        images = torch.chunk(self.transform(images), self.num_camera)
         #* image_list 是 一个长度为self.num_camera的列表，列表中的每一个元素的大小为(3， H_crop, W_crop)
         if(self.if_dataaug and self.ds_type == 'train'):
             images = self.data_aug(images)

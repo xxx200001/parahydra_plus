@@ -110,31 +110,56 @@ def str2bool(v):
 
 class MinimalCrop:
     """
-    Performs the minimal crop such that height and width are both divisible by min_div.
+    Performs the minimal center crop such that height and width are both divisible by min_div.
+    Supports:
+      - PIL.Image (W,H)
+      - torch.Tensor (C,H,W)
     """
-    
     def __init__(self, min_div=16):
-        self.min_div = min_div
-        
+        self.min_div = int(min_div)
+
     def __call__(self, image):
-        w, h = image.size
-        
-        h_new = h - (h % self.min_div)
-        w_new = w - (w % self.min_div)
-        
-        if h_new == 0 and w_new == 0:
-            return image
-        else:    
-            h_diff = h-h_new
-            w_diff = w-w_new
+        # --- PIL path ---
+        if isinstance(image, Image.Image):
+            w, h = image.size
+            h_new = h - (h % self.min_div)
+            w_new = w - (w % self.min_div)
 
-            top = int(h_diff/2)
-            bottom = h_diff-top
-            left = int(w_diff/2)
-            right = w_diff-left
+            # 原逻辑：如果 h_new==0 and w_new==0 才 return
+            # 这里保持一致（虽然一般不会出现 0）
+            if h_new == 0 and w_new == 0:
+                return image
 
-            return image.crop((left, top, w-right, h-bottom))
+            h_diff = h - h_new
+            w_diff = w - w_new
+            top = h_diff // 2
+            left = w_diff // 2
+            bottom = h_diff - top
+            right = w_diff - left
 
+            return image.crop((left, top, w - right, h - bottom))
+
+        # --- Tensor path (C,H,W) ---
+        if torch.is_tensor(image):
+            if image.dim() != 3:
+                raise ValueError(f"MinimalCrop expects a 3D tensor (C,H,W), got shape {tuple(image.shape)}")
+
+            C, H, W = image.shape
+            h_new = H - (H % self.min_div)
+            w_new = W - (W % self.min_div)
+
+            if h_new == 0 and w_new == 0:
+                return image
+
+            h_diff = H - h_new
+            w_diff = W - w_new
+            top = h_diff // 2
+            left = w_diff // 2
+
+            # Tensor slicing: [C, top:top+h_new, left:left+w_new]
+            return image[:, top:top + h_new, left:left + w_new]
+
+        raise TypeError(f"MinimalCrop expects PIL.Image or torch.Tensor, got {type(image)}")
     
 
 

@@ -369,6 +369,8 @@ def main_logic(args, command_str=None):
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}')
         loss = train_loss["loss"]
+        lr_scheduler.step()
+        lr_scheduler_aux.step()        
         is_best = False
         if(args.use_eval):
             if (epoch >= args.eval_epoch or epoch ==0 ):

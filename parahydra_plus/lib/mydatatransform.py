@@ -48,46 +48,49 @@ class Cutout(object):
     
 class CutMix:
     def __init__(self, alpha=1.0):
-        self.alpha = alpha
+        self.alpha = float(alpha)
         print(f'Using CutMix, alpha is {alpha}')
-    def rand_bbox(self, size, lamb):
-        # 获取图像的宽和高
+
+    def rand_bbox(self, size, lam):
+        # size: (C,H,W) or (...,H,W)
         W = size[-1]
         H = size[-2]
 
-        # 计算裁剪的宽和高
-        cut_ratio = np.sqrt(1.0 - lamb)
+        cut_ratio = np.sqrt(1.0 - lam)
         cut_w = int(W * cut_ratio)
         cut_h = int(H * cut_ratio)
 
-        # 随机生成裁剪的中心点
         cx = np.random.randint(W)
         cy = np.random.randint(H)
 
-        # 计算裁剪框的左上角和右下角坐标
         bbx1 = np.clip(cx - cut_w // 2, 0, W)
         bby1 = np.clip(cy - cut_h // 2, 0, H)
         bbx2 = np.clip(cx + cut_w // 2, 0, W)
         bby2 = np.clip(cy + cut_h // 2, 0, H)
 
-        return bbx1, bby1, bbx2, bby2
+        return int(bbx1), int(bby1), int(bbx2), int(bby2)
 
     def cutmix(self, image_batch):
+        """
+        image_batch: list[Tensor(C,H,W)]
+        return: list[Tensor(C,H,W)] same length
+        """
+        if len(image_batch) <= 1:
+            return image_batch
+
         lam = np.random.beta(self.alpha, self.alpha)
-        # 随机生成一个索引，用于打乱图像顺序
         rand_index = np.random.permutation(len(image_batch))
 
-        # 获取裁剪框的坐标
         bbx1, bby1, bbx2, bby2 = self.rand_bbox(image_batch[0].shape, lam)
 
-        # 复制原始图像
-        image_batch_updated = copy.deepcopy(image_batch)
+        # clone 每个 tensor（比 deepcopy 快太多）
+        out = [img.clone() for img in image_batch]
 
-        # 将随机选择的图像的裁剪区域粘贴到原始图像上
-        for i in range(len(image_batch)):
-            image_batch_updated[i][:, bbx1: bbx2, bby1:bby2] = image_batch[rand_index[i]][:, bbx1:bbx2, bby1:bby2]
+        # 注意：维度顺序是 [C, H, W] => [:, bby1:bby2, bbx1:bbx2]
+        for i in range(len(out)):
+            out[i][:, bby1:bby2, bbx1:bbx2] = image_batch[rand_index[i]][:, bby1:bby2, bbx1:bbx2]
 
-        return image_batch_updated
+        return out
 
     def __call__(self, image_batch):
         return self.cutmix(image_batch)
