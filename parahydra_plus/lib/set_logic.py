@@ -422,7 +422,6 @@ def parse_args(argv):
                         help="Use cuda")  # * 是否使用cuda
     parser.add_argument("--save_img", type=str2bool, default=False, help="Whether to save img")
     parser.add_argument("--force_crop", type=str2bool, default=False, help="Whether to force_crop in data processing")
-    parser.add_argument("--use_wandb", type=str2bool, default=False, help="Use wandb logging (True/False)")
     parser.add_argument("--use_swanlab", type=str2bool, default=False, help="Use swanlab logging (True/False)")
     parser.add_argument("--mem_stat", type=str2bool, default=False, help="Use memory stat (True/False)")
     parser.add_argument("--wandb_name", type=str,
@@ -502,7 +501,6 @@ def parse_args(argv):
     parser.add_argument("--use_tqdm", type=str2bool, default=False, help="Use tqdm while running")
     parser.add_argument("--metric", type=str, default="mse", help="metric: mse, ms-ssim")
     
-    parser.add_argument("--memheavy", action="store_true", help="use memory heavy dataloader")
     parser.add_argument("--dataaug", action="store_true", help="use dataaug")
     parser.add_argument(
         "--dataaug_alpha", type=float, default=0.16, help="dataaug_alpha used in dataaug"    #* 目前搜索到的最优超参数为0.16
@@ -521,7 +519,7 @@ def parse_args(argv):
         default=1e-4,  # * 目前测出来的最佳学习率为2e-4
         help="Learning rate (default: %(default)s)",
     )
-    parser.add_argument("--lr_strategy", type=str,
+    parser.add_argument("--lr_warmup_strategy", type=str,
                         default='Constant',
                         # default='Linear',
                         # default='Exponential',
@@ -535,19 +533,13 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--lr_decay_factor",
-        default=1,  # * 默认值设置为1 ， 表示不发生学习率衰减
+        default=0.5,  # * 默认值设置为1 ， 表示不发生学习率衰减
         type=float,
         help="learning rate decay factor (default: %(default)s",
     )
     parser.add_argument(
         "--con_decay_epoch",
-        default=500,  # * 默认值设置为100 ， 表示当连续100轮没有发生学习率衰减的时候，强制触发一次学习率衰减
-        type=int,
-        help=" (default: %(default)s",
-    )
-    parser.add_argument(
-        "--bounce_decay_limit", #* 用于限制ABEL发生权重反弹而衰减学习率的次数
-        default=10,  # * 默认值设置为10 ， 
+        default=100,  # * 默认值设置为100 ， 表示当连续100轮没有发生学习率衰减的时候，强制触发一次学习率衰减
         type=int,
         help=" (default: %(default)s",
     )
@@ -566,7 +558,7 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--warmup_steps",
-        default=1,  # * 默认值设置为1 ， 表示梯度预热为1轮
+        default=0,  # * 默认值设置为1 ， 表示梯度预热为1轮
         type=int,
         help="warmup steps (default: %(default)s",
     )
@@ -576,24 +568,10 @@ def parse_args(argv):
                         # default="maxnorm",
                         help="how to clip the gradient")
     parser.add_argument(
-        "--restart",
-        default=None,   #* 默认禁用学习率回升
-        # default= "param",
-        # default= "cycle",
-        type=str,
-        help="how to restart the lr",
-    )
-    parser.add_argument(
         "--clip_max_norm",
         default=50.0,  # * 默认值设置为50.0，表示使用梯度截断，截断到50
         type=float,
         help="gradient clipping max norm (default: %(default)s",
-    )
-    parser.add_argument(
-        "--phase_length",
-        default=10,  # * 默认值设置为10
-        type=int,
-        help="phase length in twophase (default: %(default)s",
     )
     parser.add_argument(
         "--eval_epoch", #* 从这个轮数开始，每一轮做一个eval

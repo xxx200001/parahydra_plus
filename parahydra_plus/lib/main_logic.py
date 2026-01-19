@@ -18,7 +18,7 @@ from parahydra_plus.lib.set_logic import sanitize_args,set_reorder,my_set_device
 set_loss,load_my_model,set_metric,compute_aux_loss,set_datasets
 
 from parahydra_plus.lib.mygradient import gradient_scheduler,calgradient_L2
-
+from parahydra_plus.lib.myLrScheduler import set_LrScheduler
 import numpy as np
 
 import yaml
@@ -172,7 +172,6 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
 
 
     
-    mygradient_scheduler.update(lastepochgradient = total_norm_meter.avg)
     
 
     
@@ -328,10 +327,18 @@ def main_logic(args, command_str=None):
 
     optimizer, aux_optimizer = configure_optimizers(net, args)
 
-    lr_scheduler = optim.lr_scheduler.MultiStepLR(optimizer, [100, 200, 300, 400], 0.5)
-    lr_scheduler_aux = optim.lr_scheduler.MultiStepLR(aux_optimizer, [100, 200, 300, 400], 0.5)
+    lr_scheduler, lr_scheduler_aux = set_LrScheduler(
+        optimizer,
+        aux_optimizer=aux_optimizer,
+        warmup_strategy=args.lr_warmup_strategy,
+        scale_factor=args.lr_scale_factor,
+        warmup_steps=args.warmup_steps,
+        decay_strategy="step",
+        con_decay_epoch=args.con_decay_epoch,
+        decay_factor=args.lr_decay_factor,
+    )
     mygradient_scheduler = gradient_scheduler(scale_facotr= args.gradient_scale_facotr, clip_max_norm = args.clip_max_norm if(args.clip_max_norm >0) else 1 ,
-                                              scheduler_type=args.gradient_type, phase_length= args.phase_length)
+                                              scheduler_type=args.gradient_type,)
     
     criterion = set_loss(device, args)
 
@@ -360,8 +367,7 @@ def main_logic(args, command_str=None):
 
 
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
-            {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, \
-            Learning_rate: {current_lr}')
+            {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}')
         loss = train_loss["loss"]
         is_best = False
         if(args.use_eval):
