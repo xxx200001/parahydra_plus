@@ -2,7 +2,7 @@ import torch
 import math
 #import __init__
 from torch import nn
-from compressai.models.utils import update_registered_buffers, conv, deconv
+from compressai.models.utils import update_registered_buffers
 from compressai.entropy_models import GaussianConditional
 from compressai.models import CompressionModel, get_scale_table
 from compressai.ops import quantize_ste
@@ -16,21 +16,14 @@ from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.ckbd import compress_anchor, compress_nonanchor, decompress_anchor, decompress_nonanchor
 from parahydra_plus.lib.feature_fusion import JointContextTransfer
 from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperprior, CheckMaskedConv2d
-
+from parahydra_plus.lib.transform.analysis import AnalysisTransform
+from parahydra_plus.lib.layers.conv import conv1x1, conv3x3, conv, deconv
 
 class ParaHydra_plus(nn.Module):
-    def __init__(self, N = 128, M = 192, num_camera = 2, decode_atten=JointContextTransfer):
+    def __init__(self, N = 192, M = 192, num_camera = 2, decode_atten=JointContextTransfer):
         super().__init__()
         self.num_camera = num_camera
-        self.encoder = nn.Sequential(
-            conv(3, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, M, kernel_size=5, stride=2)
-        )
+        self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
         self.atten_3 = decode_atten(M , num_camera=num_camera)
         self.decoder_1 = nn.Sequential(
