@@ -15,26 +15,16 @@ from parahydra_plus.lib.ckbd import compress_anchor, compress_nonanchor, decompr
 from parahydra_plus.lib.feature_fusion import JointContextTransfer
 from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperprior, CheckMaskedConv2d
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
+from parahydra_plus.lib.transform.synthesis import JCT_SynthesisTransform
 from parahydra_plus.lib.layers.conv import conv1x1, conv3x3, conv, deconv
 
 class LDMIC(nn.Module):
-    def __init__(self, N = 192, M = 192, num_camera = 2, decode_atten=JointContextTransfer):
+    def __init__(self, N = 192, M = 192, num_camera = 2):
         super().__init__()
         self.num_camera = num_camera
         self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
-        self.atten_3 = decode_atten(M , num_camera=num_camera)
-        self.decoder_1 = nn.Sequential(
-            deconv(M, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),
-            deconv(N, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),)
-        self.atten_4 = decode_atten(N, num_camera=num_camera)
-        self.decoder_2 = nn.Sequential(
-            deconv(N, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),
-            deconv(N, 3, kernel_size=5, stride=2)
-        )
+        self.decoder = JCT_SynthesisTransform(N=N,M=M,num_camera = num_camera)
         self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 
     def forward(self, x):
@@ -50,9 +40,8 @@ class LDMIC(nn.Module):
         y = self.encoder(x)
         y_ste,y_likelihoods,z_likelihoods = self.entropy_model(y)
 
-        y_ste = self.decoder_1(self.atten_3(y_ste))
-        x_hat = self.decoder_2(self.atten_4(y_ste))
-        
+        x_hat = self.decoder(y_ste) 
+
         x_hat_list = x_hat.chunk(self.num_camera, 0)
         z_likelihoods_list = z_likelihoods.chunk(self.num_camera, 0)
         y_likelihoods_list = y_likelihoods.chunk(self.num_camera, 0)
@@ -105,42 +94,42 @@ class LDMIC(nn.Module):
         
         return updated
     
-    def compress(self,x):
-        torch.cuda.synchronize()
-        start_time = time.time()        
-        x = torch.cat(x, dim=0) 
-        #* x 的维度为 （num_camera*B, 3, H, W）
-        y = self.encoder(x) #* 使用编码器对输入图像 x 进行编码，得到隐特征y
-        #* y 的维度为 （num_camera*B, M, H/16, W/16）
-        y_strings, z_strings, z_hat = self.entropy_model.compress(y)
-        torch.cuda.synchronize()
-        end_time = time.time()
+    # def compress(self,x):
+    #     torch.cuda.synchronize()
+    #     start_time = time.time()        
+    #     x = torch.cat(x, dim=0) 
+    #     #* x 的维度为 （num_camera*B, 3, H, W）
+    #     y = self.encoder(x) #* 使用编码器对输入图像 x 进行编码，得到隐特征y
+    #     #* y 的维度为 （num_camera*B, M, H/16, W/16）
+    #     y_strings, z_strings, z_hat = self.entropy_model.compress(y)
+    #     torch.cuda.synchronize()
+    #     end_time = time.time()
 
-        cost_time = end_time - start_time   #* 计算编码所花费的总时间，以s为单位        
-        return {"strings": [y_strings, z_strings], "shape": z_hat.size()[-2:], "cost_time": cost_time} 
+    #     cost_time = end_time - start_time   #* 计算编码所花费的总时间，以s为单位        
+    #     return {"strings": [y_strings, z_strings], "shape": z_hat.size()[-2:], "cost_time": cost_time} 
   
     
-    def decompress(self, out_dict):
-        torch.cuda.synchronize()
-        start_time = time.time()         
-        y_hat = self.entropy_model.decompress(out_dict)
+    # def decompress(self, out_dict):
+    #     torch.cuda.synchronize()
+    #     start_time = time.time()         
+    #     y_hat = self.entropy_model.decompress(out_dict)
 
-        y_hat = self.atten_3(y_hat)
+    #     y_hat = self.atten_3(y_hat)
 
-        y_hat = self.atten_4(self.decoder_1(y_hat))
+    #     y_hat = self.atten_4(self.decoder_1(y_hat))
       
-        x_hat = self.decoder_2(y_hat).clamp_(0, 1)
+    #     x_hat = self.decoder_2(y_hat).clamp_(0, 1)
  
-        x_hat_list = x_hat.chunk(self.num_camera, 0) 
-        #* x_hat_list 是一个长度为num_camera的列表，列表中每一个元素为(B,C,H,W)的重建图像x_hat
-        torch.cuda.synchronize()
-        end_time = time.time()
+    #     x_hat_list = x_hat.chunk(self.num_camera, 0) 
+    #     #* x_hat_list 是一个长度为num_camera的列表，列表中每一个元素为(B,C,H,W)的重建图像x_hat
+    #     torch.cuda.synchronize()
+    #     end_time = time.time()
 
-        cost_time = end_time - start_time   #* 计算解码所花费的总时间，以s为单位        
-        return {
-            "x_hat_list": x_hat_list,
-            "cost_time": cost_time
-        }
+    #     cost_time = end_time - start_time   #* 计算解码所花费的总时间，以s为单位        
+    #     return {
+    #         "x_hat_list": x_hat_list,
+    #         "cost_time": cost_time
+    #     }
     
     
             
@@ -148,28 +137,9 @@ class LDMIC(nn.Module):
 class LDMIC_checkboard(nn.Module):
     def __init__(self, N = 128, M = 192, decode_atten=JointContextTransfer, num_camera = 3):
         super().__init__()
-        self.encoder = nn.Sequential(
-            conv(3, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, N, kernel_size=5, stride=2),
-            GDN(N),
-            conv(N, M, kernel_size=5, stride=2)
-        )
+        self.encoder = AnalysisTransform(N=N,M=M)
         self.num_camera = num_camera
-        self.atten_3 = decode_atten(M,num_camera = num_camera)
-        self.decoder_1 = nn.Sequential(
-            deconv(M, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),
-            deconv(N, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),)
-        self.atten_4 = decode_atten(N,num_camera = num_camera)
-        self.decoder_2 = nn.Sequential(
-            deconv(N, N, kernel_size=5, stride=2),
-            GDN(N, inverse=True),
-            deconv(N, 3, kernel_size=5, stride=2)
-        )
+        self.decoder = JCT_SynthesisTransform(N=N,M=M,num_camera = num_camera)
         
         self.hyperprior = Hyperprior(in_planes=M, mid_planes=N, out_planes=M*2)
         self.context_prediction = CheckMaskedConv2d(
@@ -193,8 +163,7 @@ class LDMIC_checkboard(nn.Module):
         y = self.encoder(x)
 
         y_ste, y_likelihoods, z_likelihoods = self.forward_entropy(y)
-        y_ste = self.decoder_1(self.atten_3(y_ste))
-        x_hat = self.decoder_2(self.atten_4(y_ste))
+        x_hat = self.decoder(y_ste)
         
         x_hat_list = x_hat.chunk(num_camera, 0)
         z_likelihoods_list = z_likelihoods.chunk(num_camera, 0)
