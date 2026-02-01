@@ -16,7 +16,7 @@ from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.ckbd import compress_anchor, compress_nonanchor, decompress_anchor, decompress_nonanchor
 from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperprior, CheckMaskedConv2d
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
-from parahydra_plus.lib.transform.synthesis import JCT_SynthesisTransform
+from parahydra_plus.lib.transform.synthesis import Para_SynthesisTransform
 
 from parahydra_plus.lib.layers.conv import conv1x1, conv3x3, conv, deconv
 
@@ -28,8 +28,8 @@ class ParaHydra_plus(nn.Module):
         self.M = M
         self.N = N
 
-        self.decoder = JCT_SynthesisTransform(N=N, M=M, num_camera = self.num_camera)
-
+        #self.decoder = JCT_SynthesisTransform(N=N, M=M, num_camera = self.num_camera)
+        self.decoder = Para_SynthesisTransform(N=N, M=M, num_camera = num_camera)  
 
         self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 

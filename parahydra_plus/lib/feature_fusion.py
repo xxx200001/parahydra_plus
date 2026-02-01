@@ -166,3 +166,150 @@ class JointContextTransfer(nn.Module):
         
         return torch.cat(compact_list, dim=0)   #* 将所有视图的精炼特征 compact_list 拼接在一起，返回最终结果
         #* 返回的张量形状为 (batch_size * num_camera, channels, height, width)
+
+class PMIFM(nn.Module):
+    """_summary_
+    
+    """
+    def __init__(self,num_camera, 
+                ):
+        """_summary_
+        参数含义：
+
+        参数	作用	默认值
+        num_camera	相机数目	
+        scale_factor V的缩放因子 24
+        in_nc	输入通道数	3
+        num_RDB	进行RDB的数量	4
+        growth_rate	RDB中的增长率	4
+        num_conv_RDB RDB中的卷积层数量	4
+        num_conv_SK	SK中的卷积层数量	4
+        ratio	SK中用于计算中间层通道数的比例	16
+        d_min	SK中中间层通道数的最小值	32
+        """
+        super(PMIFM, self).__init__()
+        self.num_camera = num_camera
+        self.deep_feature = RDG(in_dim = in_nc, out_dim = in_nc, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
+
+
+        if (parallax_module == 'Multi'):
+            self.parallax_module = MultiParallax(channels= in_nc, num_conv = num_conv_SK, ratio = SK_ratio , d_min = SK_dmin, para_factor = para_factor, state = state)
+            print('Using MultiParallax module in PMIFM')
+        elif (parallax_module == 'Ver_only'):
+            skff_ver = SKConv(in_nc, in_nc , stride = 1, num_conv = num_conv_SK, ratio = SK_ratio, d_min = SK_dmin, groups = 1)
+            bq_ver = nn.Identity()
+            bs_ver = nn.Identity()
+            bn_ver = nn.BatchNorm2d(in_nc)
+        
+            self.parallax_module = VerticalParallax(bq = bq_ver, bs = bs_ver,  skff = skff_ver, para_factor = para_factor, bn = bn_ver, state = state)
+            print('Using VerticalParallax module in PMIFM')
+        elif (parallax_module == 'Hor_only'):
+            skff_hor = SKConv(in_nc, in_nc , stride = 1, num_conv = num_conv_SK, ratio = SK_ratio, d_min = SK_dmin, groups = 1)
+            bq_hor = nn.Identity()
+            bs_hor = nn.Identity()
+            bn_hor = nn.BatchNorm2d(in_nc)
+        
+            self.parallax_module = HorizontalParallax(bq = bq_hor, bs = bs_hor,  skff = skff_hor, para_factor = para_factor, bn = bn_hor, state = state)
+            print('Using HorizontalParallax module in PMIFM')
+        else:
+            self.parallax_module = MultiParallax(channels= in_nc, num_conv = num_conv_SK, ratio = SK_ratio , d_min = SK_dmin, para_factor = para_factor, state = state)
+            print('Using MultiParallax module in PMIFM')
+
+        
+        self.fusion = nn.Sequential(
+            CALayer(in_nc * 2,CA_ratio = CA_ratio),
+            nn.Conv2d(in_nc * 2, in_nc, kernel_size=1, stride=1, padding=0, bias=True)
+        )
+
+        self.scale_factor = scale_factor
+        # if(self.state == 'debug'):
+        #     self.score = [[None for _ in range(num_camera)] for _ in range(num_camera)] #* self.score[i][j] 的 维度为: (B*H, W, W)
+        #     self.M = [[None for _ in range(num_camera)] for _ in range(num_camera)] #* self.M[i][j] 的 维度为: (B*H, W, W)
+        #     self.V = [[None for _ in range(num_camera)] for _ in range(num_camera)] #* self.V[i][j] 的 维度为: (B, 1, H, W)
+        #     self.V_list = [[None for _ in range(num_camera)] for _ in range(num_camera)]  #* self.V[i][j] 的 维度为: ( B,  H, W)
+        # self.use_refine = use_refine    
+    
+        
+    def forward(self, x):
+        """_summary_
+        整体功能：
+        
+        
+        输入参数：
+        x:   (num_camera * batch_size, in_nc, H, W); 其中H,W为输入特征的大小
+        
+        返回值:
+        compact_list: (num_camera * batch_size, in_nc, H, W); 其中H,W为输入特征的大小，表示当前视图与辅助视图融合后的特征
+        V_all_sum: 一个标量，表示所有辅助视图的对对于当前视图V的均值
+
+        
+        """
+
+        
+        identity_list = x.chunk(self.num_camera, 0)  #* 将输入特征 x 按视点数目 num_camera 切分为多个视图，存储在 identity_list 中。
+        #* identity_list   为一个长度为self.num_camera的列表，每个元素为: (batch_size, in_nc, H, W)
+        rb_x= self.deep_feature(x)
+        #* rb_x: (num_camera * batch_size, in_nc, H, W); 
+        rb_list = rb_x.chunk(self.num_camera, 0 )
+        #*  rb_list 为一个长度为self.num_camera的列表，每个元素为: (batch_size, in_nc, H, W)
+        b,c,h,w = identity_list[0].shape    #* c=in_nc
+        compact_list = []   #* 用于存储每个视图的精炼特征。
+
+
+        for idx, rb_cur in enumerate(rb_list):    #* 遍历rb_x_list列表中的每一残差后视图rb
+            #* 对于每个当前视图 rb_cur， 维度为：( batch_size, in_nc, H, W)
+            
+            V_list=[]
+            # PM_list=[]
+            ParaMap_list = []
+
+            for idxx, rb_oth in enumerate(rb_list):  #* 遍历，循环一共执行num_camera-1 次
+                if(idxx == idx):
+
+                    continue
+                #* rb_oth: ( batch_size, in_nc, H, W)
+                v_left_hor, hor_leftT   = self.parallax_module(x_left = rb_cur , x_right = rb_oth)
+                #* v_left_hor: ( batch_size, 1, H, W)，
+                #* hor_leftT: ( batch_size, in_nc, H, W) 
+                #* hor_leftT右视图来预测左视图的值
+
+
+                #将当前视图与辅助视图rb_oth的相似度均值加入到V_current_sum中
+                V_list.append(v_left_hor)
+
+                ParaMap_list.append(hor_leftT)
+
+                
+            
+            
+            #* V_list 为一个长度为num_camera-1的列表，列表中每一个元素为:  ( batch_size, 1, H, W)
+            #* ParaMap_list 为一个长度为num_camera-1的列表，列表中每一个元素为:  ( batch_size, in_nc, H, W)
+            V_list = torch.cat(V_list,dim=1).contiguous()    #* V_list 为 ( batch, num_camera-1  , H, W)
+
+
+            V_list = V_list * self.scale_factor
+
+            V_list = nn.functional.softmax(V_list,dim=1).permute(1,0,2,3).contiguous()
+            #* V_list 为 (  num_camera-1  ,batch, H, W)
+            #ParaMap_list = torch.cat(ParaMap_list,dim=0) #* ParaMap_list 为 (num_camera-1 * batch, channels , height, width)
+            aggeregate_rb = torch.zeros_like(ParaMap_list[0])#* aggeregate_rb 维度为( batch_size, in_nc, H, W)，内容为全0
+            for idxx, ParaMap in enumerate(ParaMap_list):
+                #* ParaMap : ( batch_size, in_nc, H, W)
+                #* V_list [idxx].unsqueeze(1) ： (batch,1, H, W);
+                #* tmp_V:  (batch,in_nc, H, W);
+                tmp_V =  V_list [idxx].unsqueeze(1).repeat(1, c, 1, 1)
+                aggeregate_rb = aggeregate_rb + tmp_V * ParaMap
+
+
+            #* aggeregate_rb 维度为( batch_size, in_nc, H, W)
+            # A_other_camera_to_current = self.fusion(torch.cat([rb_cur, aggeregate_rb], dim=1).contiguous() )
+            #* A_other_camera_to_current 维度为( batch_size, in_nc, H, W),
+            #* A_other_camera_to_current 意义为将其他视图的信息融合到当前视图得到的融合特征
+            #A_other_camera_to_current = self.attn(rb, aggeregate_rb)
+            compact = identity_list[idx] + self.fusion(torch.cat([rb_cur, aggeregate_rb], dim=1).contiguous() )
+            compact_list.append(compact)
+        
+            #del V_list
+        compact_list = torch.cat(compact_list,dim=0)
+
+        return compact_list

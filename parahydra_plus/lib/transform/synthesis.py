@@ -103,12 +103,36 @@ class JCT_SynthesisTransform(nn.Module):
         x = self.synthesis_transform2(x)
         return x
 
-    # def stimulate_forward(self, x):
-    #     x = self.feature_fusion1.stimulate_forward(x)
-    #     x = self.synthesis_transform1(x)
-    #     x = self.feature_fusion2.stimulate_forward(x)
-    #     x = self.synthesis_transform2(x)
-    #     return x
+class Para_SynthesisTransform(nn.Module):
+    def __init__(self, N, M , num_camera , 
+                 **kwargs ):
+        super().__init__()
+        self.feature_fusion1 = PMIFM( in_nc = M, num_camera = num_camera,scale_factor = scale_factor,  para_factor = para_factor,
+                              num_RDB = num_RDB, num_conv_RDB = num_conv_RDB, growth_rate = growth_rate ,
+                              num_conv_SK = num_conv_SK, SK_ratio = SK_ratio, SK_dmin = SK_dmin, CA_ratio = CA_ratio,
+                              state = state,use_refine = PMIFM_refine,parallax_module= parallax_module)
+        self.synthesis_transform1 = nn.Sequential(
+            deconv(M, N, kernel_size=5, stride=2),
+            GDN(N, inverse=True),
+            deconv(N, N, kernel_size=5, stride=2),
+            GDN(N, inverse=True),)
+        self.feature_fusion2 = PMIFM( in_nc = N, num_camera = num_camera,scale_factor = scale_factor,  para_factor = para_factor,
+                              num_RDB = num_RDB, num_conv_RDB = num_conv_RDB, growth_rate = growth_rate ,
+                              num_conv_SK = num_conv_SK, SK_ratio = SK_ratio, SK_dmin = SK_dmin, CA_ratio = CA_ratio,
+                              state = state, use_refine = PMIFM_refine,parallax_module= parallax_module)        
+        self.synthesis_transform2 = nn.Sequential(
+            deconv(N, N, kernel_size=5, stride=2),
+            GDN(N, inverse=True),
+            deconv(N, 3, kernel_size=5, stride=2)
+        )    
+        
+
+    def forward(self, x):
+        x  = self.feature_fusion1(x)
+        x = self.synthesis_transform1(x)
+        x = self.feature_fusion2(x)
+        x = self.synthesis_transform2(x)
+        return x
 
 
 
