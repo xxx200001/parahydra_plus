@@ -283,44 +283,18 @@ class Parallax_LocalContext(nn.Module):
                  num_heads=2,
                  qkv_bias=True,
                  qk_scale=None,
-                 scale_factor = 24, para_factor = 10, num_RDB = 4 , growth_rate = 4, num_conv_RDB = 4,
-                 num_conv_SK = 4 , ratio = 16, d_min = 32, CA_ratio = 16
+                 scale_factor = 24, para_factor = 10
                 ) -> None:
-        """_summary_
-        1. __init__ 方法的整体功能
-        __init__ 方法是Parallax_LocalContext类的初始化构造函数，用于初始化Parallax_LocalContext类的各参数与层结构。
-        self.local_context1：一个LocalContext类，用于生成窗口大小为3的局部特征
-        self.local_context2：一个LocalContext类，用于生成窗口大小为5的局部特征
-        self.local_context3：一个LocalContext类，用于生成窗口大小为7的局部特征
-        self.scale_factor：用于缩放V的权重
-        self.deep_feature：一个RDG类，用于提取深层特征
-        self.refine：一个RDG类，用于对融合特征进行细化
-        self.parallax_module：一个MultiParallax类，用于生成视差特征
-        self.fusion：用于将局部窗口的特征融合为一个特征
-
-        2. __init__ 方法的参数
-        dim，window_size，mlp_ratio，num_heads，qkv_bias，qk_scale均为LocalContext类的参数
-        scale_factor：用于缩放V的权重
-        num_RDB：RDB的数量
-        growth_rate：RDB的增长率
-        num_conv_RDB：RDB中的卷积层数
-        num_conv_SK：SK中的卷积层数
-        ratio：SK中用于计算中间层通道数的比例
-        d_min：SK中中间层通道数的最小值
-        """
         super().__init__()
         self.local_context1 = LocalContext(dim=dim,window_size=3,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
         self.local_context2 = LocalContext(dim=dim,window_size=5,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
         self.local_context3 = LocalContext(dim=dim,window_size=7,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
         self.scale_factor = scale_factor
-        self.deep_feature = RDG(in_dim = dim, out_dim = dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
-        # self.refine = RDG(in_dim = 2 * dim, out_dim = dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
+        self.deep_feature = nn.Identity()
 
-        self.parallax_module  = MultiParallax(channels= dim,  num_conv = num_conv_SK, ratio = ratio , d_min = d_min , para_factor = para_factor)
-
+        self.parallax_module = MultiParallax(channels=dim, para_factor=para_factor)
         
         self.fusion = nn.Sequential(
-            CALayer(dim * 2, CA_ratio = CA_ratio),
             nn.Conv2d(dim * 2, dim, kernel_size=1, stride=1, padding=0, bias=True)
         )
     def update_resolution(self, H, W, device, mask=None):
@@ -399,28 +373,7 @@ class Multiple_LocalContext(nn.Module):
                  scale_factor = 24, para_factor = 10, num_RDB = 4 , growth_rate = 4, num_conv_RDB = 4,
                  num_conv_SK = 4 , ratio = 16, d_min = 32, CA_ratio = 16
                 ) -> None:
-        """_summary_
-        1. __init__ 方法的整体功能
-        __init__ 方法是Parallax_LocalContext类的初始化构造函数，用于初始化Parallax_LocalContext类的各参数与层结构。
-        self.local_context1：一个LocalContext类，用于生成窗口大小为3的局部特征
-        self.local_context2：一个LocalContext类，用于生成窗口大小为5的局部特征
-        self.local_context3：一个LocalContext类，用于生成窗口大小为7的局部特征
-        self.scale_factor：用于缩放V的权重
-        self.deep_feature：一个RDG类，用于提取深层特征
-        self.refine：一个RDG类，用于对融合特征进行细化
-        self.parallax_module：一个MultiParallax类，用于生成视差特征
-        self.fusion：用于将局部窗口的特征融合为一个特征
 
-        2. __init__ 方法的参数
-        dim，window_size，mlp_ratio，num_heads，qkv_bias，qk_scale均为LocalContext类的参数
-        scale_factor：用于缩放V的权重
-        num_RDB：RDB的数量
-        growth_rate：RDB的增长率
-        num_conv_RDB：RDB中的卷积层数
-        num_conv_SK：SK中的卷积层数
-        ratio：SK中用于计算中间层通道数的比例
-        d_min：SK中中间层通道数的最小值
-        """
         super().__init__()
         self.local_context1 = LocalContext(dim=dim,window_size=3,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
         self.local_context2 = LocalContext(dim=dim,window_size=5,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
@@ -429,7 +382,6 @@ class Multiple_LocalContext(nn.Module):
 
         
         self.fusion = nn.Sequential(
-            CALayer(dim * 3, CA_ratio = CA_ratio),
             nn.Conv2d(dim * 3, dim, kernel_size=1, stride=1, padding=0, bias=True)
         )
         

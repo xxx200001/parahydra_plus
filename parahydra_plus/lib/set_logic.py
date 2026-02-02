@@ -312,12 +312,6 @@ def parse_args(argv):
         # default='Hor_only',
         help="The type of parallax module in feature fusion"
     )
-    parser.add_argument(
-        "--use_RDG", type=str2bool,
-        default=False,
-        help="Whether use RDG in vanilla Attention model"
-    )
-
     
     parser.add_argument(
         "--channel_context_name", type=str,
@@ -470,33 +464,6 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--para_scale_factor", type=float, default=22, help="scale_factor used in parallax" #* 目前得到的最优视差因子
-    )
-    parser.add_argument(
-        "--num_RDB", type=int, default=2, help="num_RDB used in RDG"
-    )
-    parser.add_argument(
-        "--growth_rate", type=int, default=2, help="growth_rate used in RDG"
-    )
-    parser.add_argument(
-        "--num_conv_RDB", type=int, default=1, help="num_conv_RDB used in RDG"
-    )
-    parser.add_argument(
-        "--num_conv_SK", type=int, default=1, help="num_conv_SK used in SKConv"
-    )
-    parser.add_argument(
-        "--SK_ratio", type=int, default=16, help="SK_ratio used in SKConv"
-    )
-    parser.add_argument(
-        "--SK_dmin", type=int, default=8, help="SK_dmin used in SKConv"
-    )
-    parser.add_argument(
-        "--slice_num", type=int, default=8, help="slice_num used in MLIC" #* 目前使用的最优值为slice_num =8, 适用于M=N=192
-    )
-    parser.add_argument(
-        "--context_window", type=int, default=5, help="context_window used in MLIC"
-    ) 
-    parser.add_argument(
-        "--CA_ratio", type=int, default=16, help="CA_ratio used in CALayer"
     )   
     parser.add_argument("--i_model_path", type=str, help="Path to a checkpoint")
     parser.add_argument("--reset_lr", type=str2bool, default=False, help="Use reset lr after checkpoints")
