@@ -4,7 +4,7 @@ import math
 from torch import nn
 from parahydra_plus.lib.layers.res_blk import ResidualBlock
 import torch.nn.functional as F
-
+from parahydra_plus.lib.parallax import MultiParallax
 
 
 
@@ -187,14 +187,9 @@ class PMIFM(nn.Module):
             ResidualBlock(in_nc, in_nc),
         )
 
-        try:
-            from parahydra_plus.lib.parallax import MultiParallax
-        except Exception:
-            from lib.parallax import MultiParallax 
         self.parallax_module = MultiParallax(channels=in_nc, para_factor=para_factor, state=state)
         self.fusion = nn.Sequential(
-            nn.Conv2d(in_nc * 2, in_nc, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.LeakyReLU(inplace=True),
+            ResidualBlock(in_nc*2, in_nc),
             ResidualBlock(in_nc, in_nc),
         )
 
