@@ -2,7 +2,7 @@ import torch
 import math
 #import __init__
 from torch import nn
-from lib.utils import 
+
 
 
 
@@ -219,46 +219,51 @@ class VerticalParallax(nn.Module):
 
     
     
-class MultiParallax(nn.Module): 
-    """_summary_
-    ### 整体介绍 `MultipParallax` 类的功能
+class MultiParallax(nn.Module):
 
-    `MultipParallax` 类完成了选择性视差注意力模块，其主要功能是通过动态调整感受野和全局视差匹配，计算左右视图特征之间的注意力权重，来实现跨视图的特征交互
-    """
-    def __init__(self, channels, num_parahead =5,
-                 num_conv = 4, ratio = 16, d_min = 32, para_factor = 10, state = 'train'):
-
-        super(MultiParallax, self).__init__()
-
-        # self.bq_hor = nn.Conv2d( num_parahead * channels, channels, 1, 1, 0, groups=channels, bias=True)
-        # self.bq_ver = nn.Conv2d( num_parahead * channels, channels, 1, 1, 0, groups=channels, bias=True)
-        # self.bs_hor = nn.Conv2d( num_parahead * channels, channels, 1, 1, 0, groups=channels, bias=True)
-        # self.bs_ver = nn.Conv2d( num_parahead * channels, channels, 1, 1, 0, groups=channels, bias=True)
-        self.skff_hor = SKConv(channels, channels , stride = 1, num_conv = num_conv, ratio = ratio, d_min = d_min, groups = 1)
-        self.skff_ver = SKConv(channels, channels , stride = 1, num_conv = num_conv, ratio = ratio, d_min = d_min, groups = 1)
-        self.bq_hor = nn.Identity()
-        self.bq_ver = nn.Identity()
-        self.bs_hor = nn.Identity()
-        self.bs_ver = nn.Identity()
+    def __init__(
+        self,
+        channels: int,
+        num_parahead: int = 5,   
+        num_conv: int = 4, 
+        ratio: int = 16,    
+        d_min: int = 32,
+        para_factor: float = 10.0,
+        state: str = "train",
+    ):
+        super().__init__()
         self.bn_hor = nn.BatchNorm2d(channels)
         self.bn_ver = nn.BatchNorm2d(channels)
-        
-        self.horizontalparallax = HorizontalParallax(bq = self.bq_hor, bs = self.bs_hor,  skff = self.skff_hor, para_factor = para_factor, bn = self.bn_hor, state = state)
-        self.verticalparallax = VerticalParallax(bq = self.bq_ver, bs = self.bs_ver,  skff = self.skff_ver, para_factor = para_factor, bn = self.bn_ver, state = state)
 
+        self.q_hor = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
+        self.k_hor = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
+
+        self.q_ver = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
+        self.k_ver = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
+        self.skff_hor = nn.Identity()
+        self.skff_ver = nn.Identity()
+
+        self.horizontalparallax = HorizontalParallax(
+            bq=self.q_hor,
+            bs=self.k_hor,
+            skff=self.skff_hor,
+            bn=self.bn_hor,
+            para_factor=para_factor,
+            state=state,
+        )
+        self.verticalparallax = VerticalParallax(
+            bq=self.q_ver,
+            bs=self.k_ver,
+            skff=self.skff_ver,
+            bn=self.bn_ver,
+            para_factor=para_factor,
+            state=state,
+        )
+
+    def forward(self, x_left: torch.Tensor, x_right: torch.Tensor):
     
-    def forward(self, x_left, x_right):
+        V_hor, x_leftT_hor = self.horizontalparallax(x_left=x_left, x_right=x_right)
+        V_ver, x_leftT = self.verticalparallax(x_left=x_left, x_right=x_leftT_hor)
         
-        #* x_left : ( batch_size, in_nc, H, W), x_right: ( batch_size, in_nc, H, W)
-        #* cat_left : ( batch_size, in_nc * nb, H, W), cat_right: ( batch_size, in_nc * nb, H, W)
-
-        V_left_hor, x_leftT_hor =self.horizontalparallax(x_left=x_left, x_right= x_right)
-        #* #* x_leftT_hor 是对左视图的预测，来自于右视图的信息; x_rightT_hor 是对右视图的预测，来自于左视图的信息; 
-
-        V_left_ver,  x_leftT_hor_ver =self.verticalparallax(x_left=x_left, x_right= x_leftT_hor)  
-           
-
-        V_left = V_left_hor * V_left_ver 
-
-        return V_left, x_leftT_hor_ver
-    
+        V_left = V_hor * V_ver
+        return V_left, x_leftT

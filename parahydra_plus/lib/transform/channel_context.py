@@ -18,41 +18,17 @@ class Parallax_ChannelContext(nn.Module):
     Parallax_ChannelContext类实现了基于视差注意力的通道空间上下文模块,用来提取y_<i的上下文信息
     """
     def __init__(self, in_dim,
-                 scale_factor = 24,  para_factor = 10, num_RDB = 4 , growth_rate = 4, num_conv_RDB = 4,
-                 num_conv_SK = 4 , ratio = 16, d_min = 32, CA_ratio = 16
+                 scale_factor = 24,  para_factor = 10
                  ) -> None:
-        """_summary_
-        1. __init__ 方法的整体功能
-        __init__ 方法是Parallax_ChannelContext类的初始化构造函数，用于初始化Parallax_ChannelContext类的层结构。
-        self.slice_ch：输入特征图的通道数，即切片的通道数
-        self.scale_factor：用于缩放V的权重
-        self.deep_feature：一个RDG类，用于提取深层特征
-        self.refine：一个RDG类，用于对融合特征进行细化
-        self.parallax_module：一个MultiParallax类，用于生成视差特征
-        self.fusion：一个顺序层容器，包含三个卷积层，用于将输入特征映射为输出特征，每两个卷积层之间有GELU激活函数
-       2. __init__ 方法的参数
-        in_dim：输入特征图的通道数，即切片的通道数
-        scale_factor：用于缩放V的权重
-        num_RDB：RDB的数量
-        growth_rate：RDB的增长率
-        num_conv_RDB：RDB中的卷积层数
-        num_conv_SK：SK中的卷积层数
-        ratio：SK中用于计算中间层通道数的比例
-        d_min：SK中中间层通道数的最小值
-        """
         super().__init__()
         self.slice_ch = in_dim
         self.scale_factor = scale_factor
-        self.deep_feature = RDG(in_dim = in_dim, out_dim = in_dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
-        # self.refine = RDG(in_dim = 2 * in_dim, out_dim = in_dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
-
-
-        self.parallax_module  = MultiParallax(channels= in_dim,  num_conv = num_conv_SK, ratio = ratio , d_min = d_min , para_factor = para_factor)
-
+        self.deep_feature = nn.Identity()
+        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor)
         self.fusion = nn.Sequential(
-            CALayer(in_dim * 2,CA_ratio = CA_ratio),
             nn.Conv2d(in_dim * 2, in_dim, kernel_size=1, stride=1, padding=0, bias=True)
         )
+
 
         self.aft_process = nn.Sequential(
             nn.Conv2d(in_dim, 2*in_dim, kernel_size=3, stride=1, padding=1),
@@ -149,39 +125,16 @@ class Parallax_ChannelContext_new(nn.Module):
     Parallax_ChannelContext类实现了基于视差注意力的通道空间上下文模块,用来提取y_<i的上下文信息
     """
     def __init__(self, in_dim,
-                 scale_factor = 24,  para_factor = 10, num_RDB = 4 , growth_rate = 4, num_conv_RDB = 4,
-                 num_conv_SK = 4 , ratio = 16, d_min = 32, CA_ratio = 16
+                 scale_factor = 24,  para_factor = 10
                  ) -> None:
-        """_summary_
-        1. __init__ 方法的整体功能
-        __init__ 方法是Parallax_ChannelContext类的初始化构造函数，用于初始化Parallax_ChannelContext类的层结构。
-        self.slice_ch：输入特征图的通道数，即切片的通道数
-        self.scale_factor：用于缩放V的权重
-        self.deep_feature：一个RDG类，用于提取深层特征
-        self.refine：一个RDG类，用于对融合特征进行细化
-        self.parallax_module：一个MultiParallax类，用于生成视差特征
-        self.fusion：一个顺序层容器，包含三个卷积层，用于将输入特征映射为输出特征，每两个卷积层之间有GELU激活函数
-       2. __init__ 方法的参数
-        in_dim：输入特征图的通道数，即切片的通道数
-        scale_factor：用于缩放V的权重
-        num_RDB：RDB的数量
-        growth_rate：RDB的增长率
-        num_conv_RDB：RDB中的卷积层数
-        num_conv_SK：SK中的卷积层数
-        ratio：SK中用于计算中间层通道数的比例
-        d_min：SK中中间层通道数的最小值
-        """
         super().__init__()
         self.slice_ch = in_dim
         self.scale_factor = scale_factor
-        self.deep_feature = RDG(in_dim = in_dim, out_dim = in_dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
-        # self.refine = RDG(in_dim = 2 * in_dim, out_dim = in_dim, num_conv = num_conv_RDB, growth_rate =  growth_rate, num_RDB = num_RDB)
+        self.deep_feature = nn.Identity()
 
-
-        self.parallax_module  = MultiParallax(channels= in_dim,  num_conv = num_conv_SK, ratio = ratio , d_min = d_min , para_factor = para_factor)
+        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor)
 
         self.fusion = nn.Sequential(
-            CALayer(in_dim * 2,CA_ratio = CA_ratio),
             nn.Conv2d(in_dim * 2, in_dim, kernel_size=1, stride=1, padding=0, bias=True)
         )
 
