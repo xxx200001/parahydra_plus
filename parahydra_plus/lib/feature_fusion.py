@@ -195,8 +195,7 @@ class PMIFM(nn.Module):
             skff_type=skff_type
         )
         self.fusion = nn.Sequential(
-            nn.Conv2d(in_nc * 2, in_nc, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.LeakyReLU(inplace=True),
+            ResidualBlock(in_nc*2, in_nc),
             ResidualBlock(in_nc, in_nc),
         )
 
