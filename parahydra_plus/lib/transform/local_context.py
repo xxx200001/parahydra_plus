@@ -283,7 +283,7 @@ class Parallax_LocalContext(nn.Module):
                  num_heads=2,
                  qkv_bias=True,
                  qk_scale=None,
-                 scale_factor = 24, para_factor = 10
+                 scale_factor = 24, para_factor = 10, skff_type = "identity"
                 ) -> None:
         super().__init__()
         self.local_context1 = LocalContext(dim=dim,window_size=3,mlp_ratio=mlp_ratio, num_heads=num_heads,qkv_bias = qkv_bias, qk_scale = qk_scale)
@@ -292,7 +292,7 @@ class Parallax_LocalContext(nn.Module):
         self.scale_factor = scale_factor
         self.deep_feature = nn.Identity()
 
-        self.parallax_module = MultiParallax(channels=dim, para_factor=para_factor)
+        self.parallax_module = MultiParallax(channels=dim, para_factor=para_factor, skff_type=skff_type)
         
         self.fusion = nn.Sequential(
             nn.Conv2d(dim * 2, dim, kernel_size=1, stride=1, padding=0, bias=True)

@@ -18,13 +18,13 @@ class Parallax_ChannelContext(nn.Module):
     Parallax_ChannelContext类实现了基于视差注意力的通道空间上下文模块,用来提取y_<i的上下文信息
     """
     def __init__(self, in_dim,
-                 scale_factor = 24,  para_factor = 10
+                 scale_factor = 24,  para_factor = 10, skff_type = "identity"
                  ) -> None:
         super().__init__()
         self.slice_ch = in_dim
         self.scale_factor = scale_factor
         self.deep_feature = nn.Identity()
-        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor)
+        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor, skff_type=skff_type)
         self.fusion = nn.Sequential(
             nn.Conv2d(in_dim * 2, in_dim, kernel_size=1, stride=1, padding=0, bias=True)
         )
@@ -125,14 +125,14 @@ class Parallax_ChannelContext_new(nn.Module):
     Parallax_ChannelContext类实现了基于视差注意力的通道空间上下文模块,用来提取y_<i的上下文信息
     """
     def __init__(self, in_dim,
-                 scale_factor = 24,  para_factor = 10
+                 scale_factor = 24,  para_factor = 10, skff_type = "identity"
                  ) -> None:
         super().__init__()
         self.slice_ch = in_dim
         self.scale_factor = scale_factor
         self.deep_feature = nn.Identity()
 
-        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor)
+        self.parallax_module = MultiParallax(channels=in_dim, para_factor=para_factor, skff_type=skff_type)
 
         self.fusion = nn.Sequential(
             nn.Conv2d(in_dim * 2, in_dim, kernel_size=1, stride=1, padding=0, bias=True)

@@ -2,6 +2,7 @@ import torch
 import math
 #import __init__
 from torch import nn
+from .layers.skff import build_skff
 
 
 
@@ -224,12 +225,13 @@ class MultiParallax(nn.Module):
     def __init__(
         self,
         channels: int,
-        num_parahead: int = 5,   
-        num_conv: int = 4, 
-        ratio: int = 16,    
+        num_parahead: int = 5,
+        num_conv: int = 4,
+        ratio: int = 16,
         d_min: int = 32,
         para_factor: float = 10.0,
         state: str = "train",
+        skff_type: str = "identity",  # 新增：SKFF类型选择 ['identity', 'sknet', 'lka', 'simple_lka']
     ):
         super().__init__()
         self.bn_hor = nn.BatchNorm2d(channels)
@@ -240,8 +242,10 @@ class MultiParallax(nn.Module):
 
         self.q_ver = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
         self.k_ver = nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0, bias=True)
-        self.skff_hor = nn.Identity()
-        self.skff_ver = nn.Identity()
+
+        # 使用build_skff工厂函数创建SKFF模块
+        self.skff_hor = build_skff(skff_type, channels)
+        self.skff_ver = build_skff(skff_type, channels)
 
         self.horizontalparallax = HorizontalParallax(
             bq=self.q_hor,

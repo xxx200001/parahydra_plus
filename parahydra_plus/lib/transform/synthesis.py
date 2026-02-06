@@ -33,12 +33,6 @@ class JCT_SynthesisTransform(nn.Module):
 
 
 class Para_SynthesisTransform(nn.Module):
-    """Synthesis (decoder) with parallax attention fusion (PMIFM).
-
-    Minimal pipeline:
-      PMIFM -> 2x deconvs -> PMIFM -> 2x deconvs
-    """
-
     def __init__(
         self,
         N: int,
@@ -47,6 +41,7 @@ class Para_SynthesisTransform(nn.Module):
         scale_factor: float = 24.0,
         para_factor: float = 10.0,
         state: str = "train",
+        skff_type: str = "identity",
         **kwargs,
     ):
         super().__init__()
@@ -57,6 +52,7 @@ class Para_SynthesisTransform(nn.Module):
             scale_factor=scale_factor,
             para_factor=para_factor,
             state=state,
+            skff_type=skff_type,
         )
         self.synthesis_transform1 = nn.Sequential(
             deconv(M, N, kernel_size=5, stride=2),
@@ -71,6 +67,7 @@ class Para_SynthesisTransform(nn.Module):
             scale_factor=scale_factor,
             para_factor=para_factor,
             state=state,
+            skff_type=skff_type,
         )
         self.synthesis_transform2 = nn.Sequential(
             deconv(N, N, kernel_size=5, stride=2),

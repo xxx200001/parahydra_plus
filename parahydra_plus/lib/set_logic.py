@@ -111,7 +111,7 @@ def set_loss(device, args):
 def set_model(args):
     net = None
     if args.model_name == "ParaHydra_plus":
-        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera)
+        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, skff_type=args.skff_type)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
     elif args.model_name == "LDMIC_checkboard":
@@ -464,7 +464,12 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--para_scale_factor", type=float, default=22, help="scale_factor used in parallax" #* 目前得到的最优视差因子
-    )   
+    )
+    parser.add_argument(
+        "--skff_type", type=str, default="identity",
+        choices=['identity', 'sknet', 'lka', 'simple_lka', 'cbam', 'coord_attention', 'eca'],
+        help="SKFF module type: identity (baseline), sknet, lka, simple_lka, cbam (official CBAM), coord_attention (official Coordinate Attention), eca (official ECA-Net)"
+    )
     parser.add_argument("--i_model_path", type=str, help="Path to a checkpoint")
     parser.add_argument("--reset_lr", type=str2bool, default=False, help="Use reset lr after checkpoints")
     parser.add_argument("--reset_bestloss", type=str2bool, default=False, help="Use reset best_loss after checkpoints")
