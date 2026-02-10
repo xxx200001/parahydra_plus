@@ -177,12 +177,14 @@ class PMIFM(nn.Module):
         para_factor: float = 10.0,
         state: str = "train",
         skff_type: str = "identity",  # 新增：SKFF类型选择
+        cross_attn = False,
         **kwargs,
     ):
         super().__init__()
         self.num_camera = num_camera
         self.scale_factor = scale_factor
-
+        self.channels = in_nc
+        self.cross_attn = cross_attn
         self.deep_feature = nn.Sequential(
             ResidualBlock(in_nc, in_nc),
             ResidualBlock(in_nc, in_nc),
@@ -194,6 +196,9 @@ class PMIFM(nn.Module):
             state=state,
             skff_type=skff_type
         )
+        if self.cross_attn :
+            self.attn = EfficientAttention(key_in_channels=self.channels, query_in_channels=self.channels, key_channels=self.channels//8, 
+                head_count=2, value_channels=self.channels//4)     #* 交叉注意力   
         self.fusion = nn.Sequential(
             ResidualBlock(in_nc*2, in_nc),
             ResidualBlock(in_nc, in_nc),
@@ -230,7 +235,8 @@ class PMIFM(nn.Module):
             for k, aligned in enumerate(aligned_list):
                 w = weights[:, k : k + 1, :, :] 
                 agg = agg + aligned * w
-
+            if self.cross_attn :
+                agg = self.attn(rb_cur, agg)
             fused = identity_views[i] + self.fusion(torch.cat([rb_cur, agg], dim=1).contiguous())
             out_views.append(fused)
 
