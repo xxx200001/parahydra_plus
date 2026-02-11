@@ -42,10 +42,11 @@ class Para_SynthesisTransform(nn.Module):
         para_factor: float = 10.0,
         state: str = "train",
         skff_type: str = "identity",
+        cross_attn = False,
         **kwargs,
     ):
         super().__init__()
-
+        self.cross_attn = cross_attn
         self.feature_fusion1 = PMIFM(
             in_nc=M,
             num_camera=num_camera,
@@ -53,6 +54,7 @@ class Para_SynthesisTransform(nn.Module):
             para_factor=para_factor,
             state=state,
             skff_type=skff_type,
+            cross_attn=self.cross_attn,
         )
         self.synthesis_transform1 = nn.Sequential(
             deconv(M, N, kernel_size=5, stride=2),
@@ -68,6 +70,7 @@ class Para_SynthesisTransform(nn.Module):
             para_factor=para_factor,
             state=state,
             skff_type=skff_type,
+            cross_attn=self.cross_attn,
         )
         self.synthesis_transform2 = nn.Sequential(
             deconv(N, N, kernel_size=5, stride=2),
