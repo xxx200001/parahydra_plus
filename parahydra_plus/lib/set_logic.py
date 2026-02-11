@@ -111,7 +111,7 @@ def set_loss(device, args):
 def set_model(args):
     net = None
     if args.model_name == "ParaHydra_plus":
-        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, skff_type=args.skff_type,cross_attn=args.cross_attn)
+        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, skff_type=args.skff_type)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
     elif args.model_name == "LDMIC_checkboard":
@@ -320,21 +320,6 @@ def parse_args(argv):
         #
         help="The name of channel_context_name in entropy model"
     )
-    parser.add_argument(
-        "--PMIFM_refine",
-        type=str2bool, 
-        default=True, 
-        help="Use refine in PMIFM (True/False)"
-    )#* 是否使用PMIFM的refine模块
-    parser.add_argument(
-        "--cross_attn", type=str2bool, default=False, help="Use Cross Attn in PMIFM"
-    )  # * 在PGCM中是否使用通道上下文的结果作为输入  
-    parser.add_argument(
-        "--use_PLCM", type=str2bool, default=True, help="Use PLCM (True/False)"
-    )  # * 在Para_MLIC中是否使用PLCM作为输入     
-    parser.add_argument(
-        "--use_PCCM", type=str2bool, default=True, help="Use PCCM (True/False)"
-    )  # * 在Para_MLIC中是否使用PCCM作为输入 
     parser.add_argument(
         "--user_name", type=str,
         # default='zht',
