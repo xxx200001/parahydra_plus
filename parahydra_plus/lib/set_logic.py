@@ -467,8 +467,8 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--skff_type", type=str, default="identity",
-        choices=['identity', 'sknet', 'lka', 'simple_lka', 'cbam', 'coord_attention', 'eca'],
-        help="SKFF module type: identity (baseline), sknet, lka, simple_lka, cbam (official CBAM), coord_attention (official Coordinate Attention), eca (official ECA-Net)"
+        choices=['identity', 'sknet', 'sknet_old', 'lka', 'simple_lka', 'cbam', 'coord_attention', 'eca', 'saf'],
+        help="SKFF module type: identity (baseline), sknet (modern version with dilation), sknet_old (original SKNet paper implementation), lka, simple_lka, cbam (official CBAM), coord_attention (official Coordinate Attention), eca (official ECA-Net), saf (Spatial Adaptive Fusion)"
     )
     parser.add_argument("--i_model_path", type=str, help="Path to a checkpoint")
     parser.add_argument("--reset_lr", type=str2bool, default=False, help="Use reset lr after checkpoints")

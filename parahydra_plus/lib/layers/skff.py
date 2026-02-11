@@ -97,6 +97,49 @@ class SKConv(nn.Module):
 
         return V
 
+class SKConv_old(nn.Module):
+    def __init__(self, features, WH, M, G, r, stride=1 ,L=32):
+        super(SKConv_old, self).__init__()
+        d = max(int(features/r), L)
+        self.M = M
+        self.features = features
+        self.convs = nn.ModuleList([])
+        for i in range(M):
+            self.convs.append(nn.Sequential(
+                nn.Conv2d(features, features, kernel_size=3+i*2, stride=stride, padding=1+i, groups=G),
+                nn.BatchNorm2d(features),
+                nn.ReLU(inplace=False)
+            ))
+        # self.gap = nn.AvgPool2d(int(WH/stride))
+        self.fc = nn.Linear(features, d)
+        self.fcs = nn.ModuleList([])
+        for i in range(M):
+            self.fcs.append(
+                nn.Linear(d, features)
+            )
+        self.softmax = nn.Softmax(dim=1)
+        
+    def forward(self, x):
+        for i, conv in enumerate(self.convs):
+            fea = conv(x).unsqueeze(dim=1)
+            if i == 0:
+                feas = fea
+            else:
+                feas = torch.cat([feas, fea], dim=1)
+        fea_U = torch.sum(feas, dim=1)
+        # fea_s = self.gap(fea_U).squeeze_()
+        fea_s = fea_U.mean(-1).mean(-1)
+        fea_z = self.fc(fea_s)
+        for i, fc in enumerate(self.fcs):
+            vector = fc(fea_z).unsqueeze(dim=1)
+            if i == 0:
+                attention_vectors = vector
+            else:
+                attention_vectors = torch.cat([attention_vectors, vector], dim=1)
+        attention_vectors = self.softmax(attention_vectors)
+        attention_vectors = attention_vectors.unsqueeze(-1).unsqueeze(-1)
+        fea_v = (feas * attention_vectors).sum(dim=1)
+        return fea_v
 
 class LKA(nn.Module):
     """
@@ -319,6 +362,132 @@ class ECAAttention(nn.Module):
         return x * y.expand_as(x)
 
 
+class SpatialAdaptiveFusion(nn.Module):
+    """
+    Spatial Adaptive Fusion (SAF)
+
+    空间自适应多尺度特征融合模块。与SKConv的通道级选择不同，SAF为每个空间位置
+    生成独立的融合权重，使得不同区域可以自适应地选择局部特征或上下文特征。
+
+    设计思想：
+    - 边缘/细节区域：更依赖局部特征（小感受野）
+    - 平滑/纹理区域：更依赖上下文特征（大感受野）
+    - 通过空间注意力图实现像素级的自适应选择
+
+    Args:
+        channels: 输入和输出通道数（保持一致以支持残差连接）
+        expand_ratio: 中间层通道缩减比例，默认0.5，用于控制计算量
+        num_branches: 分支数量，默认2（局部+上下文）
+
+    特点：
+    - 使用Depthwise卷积保证计算效率
+    - 空间级注意力权重（vs SKConv的通道级权重）
+    - 支持残差连接
+    """
+    def __init__(self, channels, expand_ratio=0.5, num_branches=2):
+        super(SpatialAdaptiveFusion, self).__init__()
+
+        if num_branches != 2:
+            raise NotImplementedError("Currently only supports 2 branches")
+
+        self.channels = channels
+        self.num_branches = num_branches
+
+        # 计算中间层通道数
+        hidden_dim = max(int(channels * expand_ratio), 8)  # 至少8个通道
+
+        # 1. 特征投影：降维以减少计算量
+        self.proj = nn.Sequential(
+            nn.Conv2d(channels, hidden_dim, kernel_size=1, bias=False),
+            nn.BatchNorm2d(hidden_dim),
+            nn.ReLU(inplace=True)
+        )
+
+        # 2. 多尺度分支（使用Depthwise卷积）
+        # 分支A: 局部细节特征 (3x3, dilation=1)
+        self.local_branch = nn.Sequential(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1,
+                     groups=hidden_dim, bias=False),
+            nn.BatchNorm2d(hidden_dim),
+            nn.ReLU(inplace=True)
+        )
+
+        # 分支B: 上下文特征 (3x3, dilation=3, 等效感受野约7x7)
+        self.context_branch = nn.Sequential(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=3,
+                     dilation=3, groups=hidden_dim, bias=False),
+            nn.BatchNorm2d(hidden_dim),
+            nn.ReLU(inplace=True)
+        )
+
+        # 3. 空间选择器：生成每个像素位置的融合权重
+        # 输入：两个分支的拼接特征
+        # 输出：[B, num_branches, H, W] 的权重图
+        selector_hidden = max(hidden_dim // 4, 8)
+        self.selector = nn.Sequential(
+            nn.Conv2d(hidden_dim * num_branches, selector_hidden,
+                     kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(selector_hidden),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(selector_hidden, num_branches, kernel_size=1, bias=True),
+            nn.Softmax(dim=1)  # 在分支维度上归一化
+        )
+
+        # 4. 输出投影：恢复通道数
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(hidden_dim, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels)
+        )
+
+        # 初始化
+        self._init_weights()
+
+    def _init_weights(self):
+        """权重初始化"""
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm2d):
+                init.constant_(m.weight, 1)
+                init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        """
+        Args:
+            x: [B, C, H, W]
+        Returns:
+            out: [B, C, H, W]
+        """
+        identity = x
+
+        # 1. 特征投影降维
+        feat = self.proj(x)  # [B, hidden_dim, H, W]
+
+        # 2. 提取多尺度特征
+        feat_local = self.local_branch(feat)      # [B, hidden_dim, H, W]
+        feat_context = self.context_branch(feat)  # [B, hidden_dim, H, W]
+
+        # 3. 生成空间自适应权重
+        # 拼接所有分支的特征，让网络学习每个位置应该选择哪个分支
+        cat_feat = torch.cat([feat_local, feat_context], dim=1)  # [B, hidden_dim*2, H, W]
+        weights = self.selector(cat_feat)  # [B, 2, H, W]
+
+        # 分离每个分支的权重
+        w_local = weights[:, 0:1, :, :]    # [B, 1, H, W]
+        w_context = weights[:, 1:2, :, :]  # [B, 1, H, W]
+
+        # 4. 空间自适应加权融合
+        # 每个像素位置根据其权重图独立融合特征
+        fused = feat_local * w_local + feat_context * w_context  # [B, hidden_dim, H, W]
+
+        # 5. 恢复通道数并添加残差连接
+        out = self.out_proj(fused)  # [B, C, H, W]
+
+        return out + identity
+
+
 def build_skff(skff_type, channels, **kwargs):
 
     if skff_type == 'identity':
@@ -335,6 +504,23 @@ def build_skff(skff_type, channels, **kwargs):
             r=r,
             L=L,
             stride=1
+        )
+
+    elif skff_type == 'sknet_old':
+        WH = kwargs.get('WH', 32)
+        M = kwargs.get('M', 2)
+        G = kwargs.get('G', 1)
+        r = kwargs.get('r', 16)
+        stride = kwargs.get('stride', 1)
+        L = kwargs.get('L', 32)
+        return SKConv_old(
+            features=channels,
+            WH=WH,
+            M=M,
+            G=G,
+            r=r,
+            stride=stride,
+            L=L
         )
 
     elif skff_type == 'lka':
@@ -364,9 +550,18 @@ def build_skff(skff_type, channels, **kwargs):
         kernel_size = kwargs.get('kernel_size', 3)
         return ECAAttention(kernel_size=kernel_size)
 
+    elif skff_type == 'saf':
+        expand_ratio = kwargs.get('expand_ratio', 0.5)
+        num_branches = kwargs.get('num_branches', 2)
+        return SpatialAdaptiveFusion(
+            channels=channels,
+            expand_ratio=expand_ratio,
+            num_branches=num_branches
+        )
+
     else:
         raise ValueError(
             f"Unknown skff_type: {skff_type}. "
-            f"Choose from ['identity', 'sknet', 'lka', 'simple_lka', "
-            f"'cbam', 'coord_attention', 'eca']"
+            f"Choose from ['identity', 'sknet', 'sknet_old', 'lka', 'simple_lka', "
+            f"'cbam', 'coord_attention', 'eca', 'saf']"
         )
