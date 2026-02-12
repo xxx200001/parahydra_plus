@@ -1,5 +1,4 @@
 import torch
-import math
 #import __init__
 from torch import nn
 from .layers.skff import build_skff
@@ -225,10 +224,6 @@ class MultiParallax(nn.Module):
     def __init__(
         self,
         channels: int,
-        num_parahead: int = 5,
-        num_conv: int = 4,
-        ratio: int = 16,
-        d_min: int = 32,
         para_factor: float = 10.0,
         state: str = "train",
         skff_type: str = "identity",  # 新增：SKFF类型选择 ['identity', 'sknet', 'lka', 'simple_lka']

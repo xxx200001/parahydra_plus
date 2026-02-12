@@ -1,5 +1,4 @@
 import torch
-import math
 #import __init__
 from torch import nn
 from parahydra_plus.lib.layers.res_blk import ResidualBlock
@@ -177,7 +176,6 @@ class PMIFM(nn.Module):
         para_factor: float = 10.0,
         state: str = "train",
         skff_type: str = "identity",
-        **kwargs,
     ):
         super().__init__()
         self.num_camera = num_camera

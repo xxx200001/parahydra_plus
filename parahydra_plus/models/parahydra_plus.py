@@ -1,5 +1,4 @@
 import torch
-import math
 #import __init__
 from torch import nn
 from compressai.models.utils import update_registered_buffers
@@ -80,7 +79,7 @@ class ParaHydra_plus(nn.Module):
         current_state_dict.update(entropy_dict["gaussian_conditional_dict"])
         return current_state_dict
 
-    def load_state_dict(self, state_dict, strict = True):
+    def load_state_dict(self, state_dict):
         
         entropy_prefix = "entropy_model."
         entropy_state_dict = {
