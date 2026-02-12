@@ -13,26 +13,24 @@ class SKConv(nn.Module):
     Args:
         in_channels: 输入通道数
         out_channels: 输出通道数
-        M: 分支数量，默认2（3×3和5×5）
-        r: reduction ratio for SE-like attention，默认16
-        L: 最小通道数，默认32
+        num_branches: 分支数量，默认2（3×3和5×5）
+        reduction_ratio: reduction ratio for SE-like attention，默认16
+        min_channels: 最小通道数，默认32
         stride: 卷积步长
         groups: 分组卷积的组数
     """
-    def __init__(self, in_channels, out_channels, stride=1, M=2, r=16, L=32, groups=1):
+    def __init__(self, in_channels, out_channels, stride=1, num_branches=2, reduction_ratio=16, min_channels=32, groups=1):
         super(SKConv, self).__init__()
-        self.M = M
-        self.out_channels = out_channels
 
         # 计算SE模块的中间通道数
-        d = max(int(out_channels / r), L)
+        reduced_channels = max(int(out_channels / reduction_ratio), min_channels)
 
         # 多个分支，每个分支使用不同的kernel size
-        self.convs = nn.ModuleList([])
-        for i in range(M):
+        self.branch_convs = nn.ModuleList([])
+        for i in range(num_branches):
             # 第一个分支用3×3，第二个分支用5×5（通过dilation实现）
             if i == 0:
-                self.convs.append(
+                self.branch_convs.append(
                     nn.Sequential(
                         nn.Conv2d(in_channels, out_channels, kernel_size=3,
                                 stride=stride, padding=1, groups=groups, bias=False),
@@ -41,7 +39,7 @@ class SKConv(nn.Module):
                     )
                 )
             else:
-                self.convs.append(
+                self.branch_convs.append(
                     nn.Sequential(
                         nn.Conv2d(in_channels, out_channels, kernel_size=3,
                                 stride=stride, padding=2, dilation=2, groups=groups, bias=False),
@@ -51,95 +49,141 @@ class SKConv(nn.Module):
                 )
 
         # Fuse: 全局平均池化 + FC层生成注意力权重
-        self.fc = nn.Sequential(
-            nn.Conv2d(out_channels, d, kernel_size=1, bias=False),
-            nn.BatchNorm2d(d),
+        self.fc_compress = nn.Sequential(
+            nn.Conv2d(out_channels, reduced_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(reduced_channels),
             nn.ReLU(inplace=True)
         )
 
         # Select: 为每个分支生成注意力权重
-        self.fcs = nn.ModuleList([])
-        for i in range(M):
-            self.fcs.append(
-                nn.Conv2d(d, out_channels, kernel_size=1, bias=False)
+        self.fc_branches = nn.ModuleList([])
+        for i in range(num_branches):
+            self.fc_branches.append(
+                nn.Conv2d(reduced_channels, out_channels, kernel_size=1, bias=False)
             )
         self.softmax = nn.Softmax(dim=1)
 
     def forward(self, x):
-        batch_size = x.size(0)
-
         # Split: 多个分支的输出
-        feats = [conv(x) for conv in self.convs]
+        branch_features = [conv(x) for conv in self.branch_convs]
 
         # Fuse: 将所有分支的特征相加
-        U = sum(feats)  # [B, C, H, W]
+        fused_features = sum(branch_features)  # [B, C, H, W]
 
         # 全局平均池化
-        S = U.mean(dim=(2, 3), keepdim=True)  # [B, C, 1, 1]
+        pooled_features = fused_features.mean(dim=(2, 3), keepdim=True)  # [B, C, 1, 1]
 
-        # FC层
-        Z = self.fc(S)  # [B, d, 1, 1]
+        # FC层压缩
+        compressed_features = self.fc_compress(pooled_features)  # [B, reduced_channels, 1, 1]
 
         # Select: 为每个分支生成注意力权重
-        weights = []
-        for fc in self.fcs:
-            weight = fc(Z)  # [B, C, 1, 1]
-            weights.append(weight)
+        attention_scores_list = []
+        for fc_branch in self.fc_branches:
+            attention_score = fc_branch(compressed_features)  # [B, C, 1, 1]
+            attention_scores_list.append(attention_score)
 
         # 将所有权重堆叠并进行softmax
-        weights = torch.stack(weights, dim=1)  # [B, M, C, 1, 1]
-        attention_weights = self.softmax(weights)  # [B, M, C, 1, 1]
+        attention_scores = torch.stack(attention_scores_list, dim=1)  # [B, num_branches, C, 1, 1]
+        attention_weights = self.softmax(attention_scores)  # [B, num_branches, C, 1, 1]
 
         # 加权融合
-        V = torch.zeros_like(feats[0])
-        for i, feat in enumerate(feats):
-            V += attention_weights[:, i] * feat
+        output = torch.zeros_like(branch_features[0])
+        for i, branch_feat in enumerate(branch_features):
+            output += attention_weights[:, i] * branch_feat
 
-        return V
+        return output
 
 class SKConv_old(nn.Module):
-    def __init__(self, features, WH, M, G, r, stride=1 ,L=32):
+    def __init__(self, features, WH, num_branches, num_groups, reduction_ratio, stride=1, min_channels=32):
+        """
+        Selective Kernel Convolution
+
+        Args:
+            features: 输入/输出通道数
+            WH: 特征图宽高（未使用）
+            num_branches: 分支数量（不同卷积核大小的数量）
+            num_groups: 分组卷积的组数
+            reduction_ratio: 降维比例
+            stride: 卷积步长
+            min_channels: 降维后的最小通道数
+        """
         super(SKConv_old, self).__init__()
-        d = max(int(features/r), L)
-        self.M = M
+
+        # 计算降维后的通道数
+        reduced_channels = max(int(features / reduction_ratio), min_channels)
+
+        self.num_branches = num_branches
         self.features = features
-        self.convs = nn.ModuleList([])
-        for i in range(M):
-            self.convs.append(nn.Sequential(
-                nn.Conv2d(features, features, kernel_size=3+i*2, stride=stride, padding=1+i, groups=G),
+
+        # 创建多个不同卷积核大小的分支
+        self.branch_convs = nn.ModuleList([])
+        for i in range(num_branches):
+            self.branch_convs.append(nn.Sequential(
+                nn.Conv2d(features, features,
+                         kernel_size=3 + i*2,
+                         stride=stride,
+                         padding=1 + i,
+                         groups=num_groups),
                 nn.BatchNorm2d(features),
                 nn.ReLU(inplace=False)
             ))
-        # self.gap = nn.AvgPool2d(int(WH/stride))
-        self.fc = nn.Linear(features, d)
-        self.fcs = nn.ModuleList([])
-        for i in range(M):
-            self.fcs.append(
-                nn.Linear(d, features)
-            )
+
+        # 注意力机制的全连接层
+        self.fc_compress = nn.Linear(features, reduced_channels)
+
+        self.fc_branches = nn.ModuleList([])
+        for i in range(num_branches):
+            self.fc_branches.append(nn.Linear(reduced_channels, features))
+
         self.softmax = nn.Softmax(dim=1)
-        
+
     def forward(self, x):
-        for i, conv in enumerate(self.convs):
-            fea = conv(x).unsqueeze(dim=1)
-            if i == 0:
-                feas = fea
-            else:
-                feas = torch.cat([feas, fea], dim=1)
-        fea_U = torch.sum(feas, dim=1)
-        # fea_s = self.gap(fea_U).squeeze_()
-        fea_s = fea_U.mean(-1).mean(-1)
-        fea_z = self.fc(fea_s)
-        for i, fc in enumerate(self.fcs):
-            vector = fc(fea_z).unsqueeze(dim=1)
-            if i == 0:
-                attention_vectors = vector
-            else:
-                attention_vectors = torch.cat([attention_vectors, vector], dim=1)
-        attention_vectors = self.softmax(attention_vectors)
-        attention_vectors = attention_vectors.unsqueeze(-1).unsqueeze(-1)
-        fea_v = (feas * attention_vectors).sum(dim=1)
-        return fea_v
+        """
+        Args:
+            x: 输入特征 (batch_size, features, height, width)
+        Returns:
+            output: 加权融合后的输出 (batch_size, features, height, width)
+        """
+        # ===== 步骤1: 通过所有卷积分支 =====
+        branch_features_list = []
+        for i, conv_branch in enumerate(self.branch_convs):
+            branch_out = conv_branch(x)  # (B, C, H, W)
+            branch_out = branch_out.unsqueeze(dim=1)  # (B, 1, C, H, W)
+            branch_features_list.append(branch_out)
+
+        # 拼接所有分支
+        all_branches = torch.cat(branch_features_list, dim=1)  # (B, num_branches, C, H, W)
+
+        # ===== 步骤2: 融合所有分支（初步求和） =====
+        fused_features = torch.sum(all_branches, dim=1)  # (B, C, H, W)
+
+        # ===== 步骤3: 全局平均池化 =====
+        global_feature = fused_features.mean(-1).mean(-1)  # (B, C)
+
+        # ===== 步骤4: 降维 =====
+        compressed_feature = self.fc_compress(global_feature)  # (B, reduced_channels)
+
+        # ===== 步骤5: 为每个分支计算注意力向量 =====
+        attention_vectors_list = []
+        for i, fc_branch in enumerate(self.fc_branches):
+            attention_vector = fc_branch(compressed_feature)  # (B, C)
+            attention_vector = attention_vector.unsqueeze(dim=1)  # (B, 1, C)
+            attention_vectors_list.append(attention_vector)
+
+        # 拼接所有注意力向量
+        attention_scores = torch.cat(attention_vectors_list, dim=1)  # (B, num_branches, C)
+
+        # ===== 步骤6: Softmax 归一化 =====
+        attention_weights = self.softmax(attention_scores)  # (B, num_branches, C)
+
+        # ===== 步骤7: 扩展维度 =====
+        attention_weights = attention_weights.unsqueeze(-1).unsqueeze(-1)  # (B, num_branches, C, 1, 1)
+
+        # ===== 步骤8: 加权融合 =====
+        weighted_features = all_branches * attention_weights  # (B, num_branches, C, H, W)
+        output = weighted_features.sum(dim=1)  # (B, C, H, W)
+
+        return output
 
 class LKA(nn.Module):
     """
