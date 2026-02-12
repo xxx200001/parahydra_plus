@@ -93,6 +93,92 @@ class SKConv(nn.Module):
 
         return output
 
+class SKConv_dilation(nn.Module):
+    """
+    Selective Kernel Convolution with Progressive Dilation
+
+    使用渐进式空洞卷积（dilation）实现多尺度特征融合
+    相比 SKConv，使用 3 个分支，dilation 分别为 1, 2, 3
+
+    Args:
+        in_channels: 输入通道数
+        out_channels: 输出通道数
+        stride: 卷积步长
+        num_branches: 分支数量，默认3
+        reduction_ratio: 降维比例，默认16
+        min_channels: 最小通道数，默认32
+        groups: 分组卷积的组数，默认32
+    """
+    def __init__(self, in_channels, out_channels, stride=1, num_branches=3, reduction_ratio=16, min_channels=32, groups=32):
+        super(SKConv_dilation, self).__init__()
+
+        # 计算降维后的通道数
+        reduced_channels = max(in_channels // reduction_ratio, min_channels)
+
+        self.num_branches = num_branches
+        self.out_channels = out_channels
+
+        # 创建多个分支，使用渐进式 dilation
+        self.branch_convs = nn.ModuleList()
+        for i in range(num_branches):
+            self.branch_convs.append(nn.Sequential(
+                nn.Conv2d(in_channels, out_channels,
+                         kernel_size=3,
+                         stride=stride,
+                         padding=1+i,      # padding: 1, 2, 3, ...
+                         dilation=1+i,     # dilation: 1, 2, 3, ... (感受野: 3×3, 5×5, 7×7, ...)
+                         groups=groups,
+                         bias=False),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(inplace=True)
+            ))
+
+        # 全局平均池化
+        self.global_pool = nn.AdaptiveAvgPool2d(1)
+
+        # 降维层
+        self.fc_compress = nn.Sequential(
+            nn.Conv2d(out_channels, reduced_channels, 1, bias=False),
+            nn.BatchNorm2d(reduced_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 生成每个分支的注意力权重
+        self.fc_attention = nn.Conv2d(reduced_channels, out_channels * num_branches, 1, 1, bias=False)
+
+        self.softmax = nn.Softmax(dim=1)
+
+    def forward(self, x):
+        batch_size = x.size(0)
+
+        # ===== 步骤1: Split - 通过所有分支 =====
+        branch_features = []
+        for conv_branch in self.branch_convs:
+            branch_features.append(conv_branch(x))
+
+        # ===== 步骤2: Fuse - 融合所有分支 =====
+        fused_features = sum(branch_features)  # [B, C, H, W]
+
+        # ===== 步骤3: 全局平均池化 =====
+        pooled_features = self.global_pool(fused_features)  # [B, C, 1, 1]
+
+        # ===== 步骤4: 降维 =====
+        compressed_features = self.fc_compress(pooled_features)  # [B, reduced_channels, 1, 1]
+
+        # ===== 步骤5: 生成注意力权重 =====
+        attention_scores = self.fc_attention(compressed_features)  # [B, C*num_branches, 1, 1]
+        attention_scores = attention_scores.reshape(batch_size, self.num_branches, self.out_channels, 1, 1)
+
+        # ===== 步骤6: Softmax 归一化（在分支维度上） =====
+        attention_weights = self.softmax(attention_scores)  # [B, num_branches, C, 1, 1]
+
+        # ===== 步骤7: Selection - 加权融合 =====
+        output = torch.zeros_like(branch_features[0])
+        for i, branch_feat in enumerate(branch_features):
+            output += attention_weights[:, i] * branch_feat
+
+        return output
+
 class SKConv_old(nn.Module):
     def __init__(self, features, WH, num_branches, num_groups, reduction_ratio, stride=1, min_channels=32):
         """
@@ -538,33 +624,52 @@ def build_skff(skff_type, channels, **kwargs):
         return nn.Identity()
 
     elif skff_type == 'sknet':
-        M = kwargs.get('M', 2)
-        r = kwargs.get('r', 16)
-        L = kwargs.get('L', 32)
+        num_branches = kwargs.get('num_branches', 2)
+        reduction_ratio = kwargs.get('reduction_ratio', 16)
+        min_channels = kwargs.get('min_channels', 32)
+        groups = kwargs.get('groups', 1)
+        stride = kwargs.get('stride', 1)
         return SKConv(
             in_channels=channels,
             out_channels=channels,
-            M=M,
-            r=r,
-            L=L,
-            stride=1
+            stride=stride,
+            num_branches=num_branches,
+            reduction_ratio=reduction_ratio,
+            min_channels=min_channels,
+            groups=groups
         )
 
     elif skff_type == 'sknet_old':
         WH = kwargs.get('WH', 32)
-        M = kwargs.get('M', 2)
-        G = kwargs.get('G', 1)
-        r = kwargs.get('r', 16)
+        num_branches = kwargs.get('num_branches', 2)
+        num_groups = kwargs.get('num_groups', 1)
+        reduction_ratio = kwargs.get('reduction_ratio', 16)
         stride = kwargs.get('stride', 1)
-        L = kwargs.get('L', 32)
+        min_channels = kwargs.get('min_channels', 32)
         return SKConv_old(
             features=channels,
             WH=WH,
-            M=M,
-            G=G,
-            r=r,
+            num_branches=num_branches,
+            num_groups=num_groups,
+            reduction_ratio=reduction_ratio,
             stride=stride,
-            L=L
+            min_channels=min_channels
+        )
+
+    elif skff_type == 'sknet_dilation':
+        num_branches = kwargs.get('num_branches', 3)
+        reduction_ratio = kwargs.get('reduction_ratio', 16)
+        min_channels = kwargs.get('min_channels', 32)
+        groups = kwargs.get('groups', 32)
+        stride = kwargs.get('stride', 1)
+        return SKConv_dilation(
+            in_channels=channels,
+            out_channels=channels,
+            stride=stride,
+            num_branches=num_branches,
+            reduction_ratio=reduction_ratio,
+            min_channels=min_channels,
+            groups=groups
         )
 
     elif skff_type == 'lka':
@@ -606,6 +711,6 @@ def build_skff(skff_type, channels, **kwargs):
     else:
         raise ValueError(
             f"Unknown skff_type: {skff_type}. "
-            f"Choose from ['identity', 'sknet', 'sknet_old', 'lka', 'simple_lka', "
+            f"Choose from ['identity', 'sknet', 'sknet_old', 'sknet_dilation', 'lka', 'simple_lka', "
             f"'cbam', 'coord_attention', 'eca', 'saf']"
         )

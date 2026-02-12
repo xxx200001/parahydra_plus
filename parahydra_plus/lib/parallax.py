@@ -226,7 +226,7 @@ class MultiParallax(nn.Module):
         channels: int,
         para_factor: float = 10.0,
         state: str = "train",
-        skff_type: str = "identity",  # 新增：SKFF类型选择 ['identity', 'sknet', 'lka', 'simple_lka']
+        skff_type: str = "identity",  # SKFF类型选择 ['identity', 'sknet', 'sknet_old', 'sknet_dilation', 'lka', 'simple_lka', 'cbam', 'coord_attention', 'eca', 'saf']
     ):
         super().__init__()
         self.bn_hor = nn.BatchNorm2d(channels)
