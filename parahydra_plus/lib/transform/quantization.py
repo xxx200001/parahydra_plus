@@ -1,9 +1,8 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from compressai.layers import subpel_conv3x3
-from lib.layers.conv import conv1x1, conv3x3, conv, deconv
-from lib.layers.res_blk import *
+from parahydra_plus.lib.layers.conv import  conv3x3,subpel_conv3x3
+
 
 
 class LatentResidualPredictionOld(nn.Module):

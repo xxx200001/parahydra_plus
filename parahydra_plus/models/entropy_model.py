@@ -8,10 +8,8 @@ from compressai.ops import quantize_ste,quantize_ste
 from compressai.layers import  MaskedConv2d
 import torch.nn.functional as F
 import copy
-
+import time
 from compressai.ans import BufferedRansEncoder, RansDecoder
-
-
 
 class CheckMaskedConv2d(nn.Conv2d):
     """
@@ -571,4 +569,6 @@ class AutoRegressEntropy_model(nn.Module):
                 hp = h + padding
                 wp = w + padding
                 y_hat[:, :, hp : hp + 1, wp : wp + 1] = rv  #* 将解码后的值 rv 填充到 y_hat 的相应位置, i.e. 空间位置为 (h+padding, w+padding)
+
+
 

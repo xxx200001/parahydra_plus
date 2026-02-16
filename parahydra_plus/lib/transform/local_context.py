@@ -3,12 +3,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.init import trunc_normal_
 #from einops import rearrange
-from lib.layers import MLP, build_position_index
-from lib.layers import conv, deconv
+from parahydra_plus.lib.layers import MLP, build_position_index
 from lib.ckbd import *
 from lib.parallax import * 
 from lib.utils import *
-from compressai.layers import ResidualBlock
 
 
 

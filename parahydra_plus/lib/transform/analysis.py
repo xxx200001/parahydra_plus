@@ -1,8 +1,7 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from lib.layers.conv import conv1x1, conv3x3, conv, deconv
-from compressai.layers import GDN
+from parahydra_plus.lib.layers.conv import conv3x3, conv
+from parahydra_plus.lib.layers.gdn import GDN
 
 class AnalysisTransform(nn.Module):
     def __init__(self, N, M):
@@ -23,5 +22,29 @@ class AnalysisTransform(nn.Module):
         return x
 
 
+class HyperAnalysis(nn.Module):
+    """
+    Local reference
+    """
+    def __init__(self, M=192, N=192):
+        super().__init__()
+        self.M = M
+        self.N = N
+        self.reduction = nn.Sequential(
+            conv3x3(M, N),
+            nn.GELU(),
+            conv3x3(N, N),
+            nn.GELU(),
+            conv3x3(N, N, stride=2),
+            nn.GELU(),
+            conv3x3(N, N),
+            nn.GELU(),
+            conv3x3(N, N, stride=2),
+        )
+
+    def forward(self, x):
+        x = self.reduction(x)
+
+        return x
 
 
