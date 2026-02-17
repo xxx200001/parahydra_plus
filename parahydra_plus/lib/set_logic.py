@@ -111,7 +111,7 @@ def set_loss(device, args):
 def set_model(args):
     net = None
     if args.model_name == "ParaHydra_plus":
-        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, skff_type=args.skff_type)
+        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera,entropy_model=args.entropy_model, skff_type=args.skff_type)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
     elif args.model_name == "LDMIC_checkboard":
@@ -293,10 +293,10 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--entropy_model", type=str,
-         default='Para_MLIC',
+        #default='Para_MLIC',
         #default='MLIC_new',
         # default='AR',
-        # default='MLIC',
+        default='MLIC',
         #
         help="The name of entropy model"
     )
