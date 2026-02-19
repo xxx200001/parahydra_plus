@@ -113,7 +113,7 @@ def set_model(args):
     if args.model_name == "ParaHydra_plus":
         net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera,entropy_model=args.entropy_model, skff_type=args.skff_type)
     elif args.model_name == "LDMIC":
-        net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera)
+        net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model)
     elif args.model_name == "LDMIC_checkboard":
         net = LDMIC_checkboard(N=args.N, M=args.M, num_camera=args.num_camera)
     return net

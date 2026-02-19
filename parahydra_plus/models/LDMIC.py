@@ -17,15 +17,22 @@ from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperpr
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
 from parahydra_plus.lib.transform.synthesis import JCT_SynthesisTransform
 from parahydra_plus.lib.layers.conv import conv1x1, conv3x3, conv, deconv
+from parahydra_plus.models.MLIC import MLIC
 
 class LDMIC(nn.Module):
-    def __init__(self, N = 192, M = 192, num_camera = 2):
+    def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR'):
         super().__init__()
         self.num_camera = num_camera
         self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
         self.decoder = JCT_SynthesisTransform(N=N,M=M,num_camera = num_camera)
-        self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
+
+        if(entropy_model == 'AR'):
+            self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
+        elif (entropy_model == 'MLIC'):
+            self.entropy_model = MLIC(N=N, M=M)
+        else:
+            self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 
     def forward(self, x):
         """_summary_
