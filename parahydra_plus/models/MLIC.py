@@ -13,6 +13,7 @@ from parahydra_plus.lib.transform.analysis import HyperAnalysis
 from parahydra_plus.lib.transform.synthesis import HyperSynthesis
 from parahydra_plus.lib.transform.local_context import LocalContext
 from parahydra_plus.lib.transform.channel_context import ChannelContext
+from parahydra_plus.lib.transform.context import LinearGlobalInterContext,LinearGlobalIntraContext
 from parahydra_plus.lib.transform.entropy import EntropyParameters
 from parahydra_plus.lib.transform.quantization import LatentResidualPrediction
 from parahydra_plus.lib.ckbd import ckbd_anchor,ckbd_nonanchor,ckbd_split,compress_anchor,compress_nonanchor,\
@@ -41,8 +42,10 @@ class MLIC(CompressionModel):
         self.gaussian_conditional:高斯条件熵模型网络
         self.local_context:一批局部空间上下文网络，输入通道数为slice_ch，输出通道数为slice_ch*2
         self.channel_context:一批通道上下文网络，输入通道数为slice_ch*i，输出通道数为slice_ch*2，当处理第一个切片时，无效
-        self.entropy_parameters_anchor:一批用于生成锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*1，输出通道数为slice_ch*2
-        self.entropy_parameters_nonanchor:一批用于生成非锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2+slice_ch*1，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*2，输出通道数为slice_ch*2
+        self.global_inter_context:一批切片间全局上下文网络，输入通道数为slice_ch*i，输出通道数为slice_ch*2，当处理第一个切片时，无效
+        self.global_intra_context:一批切片内全局上下文网络，输入通道数为slice_ch，输出通道数为slice_ch*2，当处理第一个切片时，无效
+        self.entropy_parameters_anchor:一批用于生成锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*6，输出通道数为slice_ch*2
+        self.entropy_parameters_nonanchor:一批用于生成非锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2+slice_ch*2，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*10，输出通道数为slice_ch*2
         self.lrp_anchor:一批用于预测锚点因量化而产生的潜在残差的网络，输入通道数为M+(i+1)*slice_ch，输出通道数为slice_ch
         self.lrp_nonanchor:一批用于预测非锚点因量化而产生的潜在残差的网络，输入通道数为M+(i+1)*slice_ch，输出通道数为slice_ch
         2. __init__ 方法的参数
@@ -82,13 +85,24 @@ class MLIC(CompressionModel):
             ChannelContext(in_dim=slice_ch * i, out_dim=slice_ch) if i else None
             for i in range(slice_num)
         )
+
+        # Global Reference for non-anchors
+        self.global_inter_context = nn.ModuleList(
+            #LinearGlobalInterContext(dim=slice_ch * i, out_dim=slice_ch * 2, num_heads=slice_ch * i // 32) if i else None
+            LinearGlobalInterContext(dim=slice_ch * i, out_dim=slice_ch * 2, num_heads=slice_ch * i // slice_ch) if i else None
+            for i in range(slice_num)
+        )
+        self.global_intra_context = nn.ModuleList(
+            LinearGlobalIntraContext(dim=slice_ch) if i else None
+            for i in range(slice_num)
+        )
         self.entropy_parameters_anchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_ch * 1, out_dim=slice_ch * 2)
+            EntropyParameters(in_dim=M * 2 + slice_ch * 3, out_dim=slice_ch * 2)
             if i else EntropyParameters(in_dim=M * 2, out_dim=slice_ch * 2)
             for i in range(slice_num)
         )
         self.entropy_parameters_nonanchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_ch * 2, out_dim=slice_ch * 2)
+            EntropyParameters(in_dim=M * 2 + slice_ch * 6, out_dim=slice_ch * 2)
             if i else EntropyParameters(in_dim=M * 2 + slice_ch * 1, out_dim=slice_ch * 2)
             for i in range(slice_num)
         )
@@ -201,14 +215,18 @@ class MLIC(CompressionModel):
                 y_likelihoods.append(y_slice_likelihoods)#将当前切片的似然估计值加入到y_likelihoods中
 
             else:#对于除第一个切片外的其他切片进行处理
-
+                 
+                global_inter_ctx = self.global_inter_context[idx](torch.cat(y_hat_slices, dim=1)) 
+                #*torch.cat(y_hat_slices, dim=1) 得到的变量的维度为: （num_camera*B, slice_ch*idx, H/16, W/16）
+                #将之前所有切片的重建值拼接后输入到切片间全局上下文网络中，得到切片间全局上下文
+                #* global_inter_ctx的维度为（num_camera*B, slice_ch*2, H/16, W/16）
                 channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
                 #将之前所有切片的重建值拼接后输入到通道上下文网络中，得到通道上下文
                 #* channel_ctx的维度为（num_camera*B, slice_ch*4, H/16, W/16）
                 #* hyper_params： （num_camera*B, 2* M, H/16, W/16）
                 #* Anchor(Use channel context and hyper params)
-                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
-                #* torch.cat([channel_ctx, hyper_params], dim=1) 的维度为: （num_camera*B, 2* M + slice_ch, H/16, W/16）
+                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([global_inter_ctx, channel_ctx, hyper_params], dim=1))
+                #* torch.cat([global_inter_ctx, channel_ctx, hyper_params], dim=1) 的维度为: （num_camera*B, 2* M + 6*slice_ch, H/16, W/16）
                 #利用通道上下文和超先验参数生成锚点的熵参数
                 # params_anchor的维度为（num_camera*B, slice_ch*2, H/16, W/16）
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)#将锚点的熵参数分为两部分，分别为锚点的标准差和均值
@@ -226,10 +244,12 @@ class MLIC(CompressionModel):
                 #slice_anchor的维度为（num_camera*B, slice_ch, H/16, W/16）
 
                 #* Non-anchor(Use spatial context, channel context and hyper params)
+                global_intra_ctx = self.global_intra_context[idx](y_hat_slices[-1], slice_anchor)
+                #将前一个切片的重建值和当前切片的锚点输入到切片内全局上下文网络中，得到切片内全局上下文
                 # ctx_params: [B, H, W, 2 * C]
                 local_ctx = self.local_context[idx](slice_anchor)#利用当前切片的锚点生成局部空间上下文
-                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
-                #利用局部空间上下文，通道上下文和超先验参数生成非锚点的熵参数
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, global_intra_ctx, global_inter_ctx, channel_ctx, hyper_params], dim=1))
+                #利用局部空间上下文，切片内全局上下文，切片间全局上下文，通道上下文和超先验参数生成非锚点的熵参数
                 # params_nonanchor的维度为（num_camera*B, slice_ch*2, H/16, W/16）
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)#将非锚点的熵参数分为两部分，分别为非锚点的标准差和均值
                 # split means and scales of nonanchor
@@ -270,7 +290,7 @@ class MLIC(CompressionModel):
         }
 
     def update_resolutions(self, H, W):
-        for i in range(self.slice_num):
+        for i in range(len(self.global_intra_context)):
             if i == 0:
                 self.local_context[i].update_resolution(H, W, next(self.parameters()).device, mask=None)
             else:
@@ -338,8 +358,9 @@ class MLIC(CompressionModel):
 
             else:
                 # Anchor
+                global_inter_ctx = self.global_inter_context[idx](torch.cat(y_hat_slices, dim=1))
                 channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
-                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
+                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([global_inter_ctx, channel_ctx, hyper_params], dim=1))
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
@@ -350,9 +371,10 @@ class MLIC(CompressionModel):
                 lrp_anchor = self.lrp_anchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_anchor]), dim=1))
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
+                global_intra_ctx = self.global_intra_context[idx](y_hat_slices[-1], slice_anchor)
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
-                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, global_intra_ctx, global_inter_ctx, channel_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
@@ -426,8 +448,9 @@ class MLIC(CompressionModel):
 
             else:
                 # Anchor
+                global_inter_ctx = self.global_inter_context[idx](torch.cat(y_hat_slices, dim=1))
                 channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
-                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
+                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([global_inter_ctx, channel_ctx, hyper_params], dim=1))
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
@@ -439,9 +462,10 @@ class MLIC(CompressionModel):
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
                 # Non-anchor
+                global_intra_ctx = self.global_intra_context[idx](y_hat_slices[-1], slice_anchor)
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
-                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, global_intra_ctx, global_inter_ctx, channel_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
