@@ -88,12 +88,23 @@ class MLIC(CompressionModel):
         )
 
         # Global Reference for non-anchors
+        # num_heads 必须整除 dim，否则 aggregated_values 通道数 < dim 导致 reprojection 崩溃
+        def _safe_heads(dim, target):
+            for n in range(target, 0, -1):
+                if dim % n == 0:
+                    return n
+            return 1
+
         self.global_inter_context = nn.ModuleList(
-            LinearGlobalInterContext(dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i] * 2, num_heads=sum(slice_sizes[:i]) // slice_sizes[i]) if i else None
+            LinearGlobalInterContext(
+                dim=sum(slice_sizes[:i]),
+                out_dim=slice_sizes[i] * 2,
+                num_heads=_safe_heads(sum(slice_sizes[:i]), sum(slice_sizes[:i]) // slice_sizes[i])
+            ) if i else None
             for i in range(self.slice_num)
         )
         self.global_intra_context = nn.ModuleList(
-            LinearGlobalIntraContext(dim=slice_sizes[i]) if i else None
+            LinearGlobalIntraContext(dim=slice_sizes[i], dim_kq=slice_sizes[i-1]) if i else None
             for i in range(self.slice_num)
         )
         self.entropy_parameters_anchor = nn.ModuleList(
@@ -102,8 +113,8 @@ class MLIC(CompressionModel):
             for i in range(self.slice_num)
         )
         self.entropy_parameters_nonanchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 6, out_dim=slice_sizes[i] * 2)
-            if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 1, out_dim=slice_sizes[i] * 2)
+            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 7, out_dim=slice_sizes[i] * 2)
+            if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 2, out_dim=slice_sizes[i] * 2)
             for i in range(self.slice_num)
         )
 

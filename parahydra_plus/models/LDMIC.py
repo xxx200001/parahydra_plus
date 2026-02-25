@@ -20,7 +20,7 @@ from parahydra_plus.lib.layers.conv import conv1x1, conv3x3, conv, deconv
 from parahydra_plus.models.MLIC import MLIC
 
 class LDMIC(nn.Module):
-    def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR'):
+    def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR', slice_sizes = None):
         super().__init__()
         self.num_camera = num_camera
         self.encoder = AnalysisTransform(N=N,M=M)
@@ -30,7 +30,7 @@ class LDMIC(nn.Module):
         if(entropy_model == 'AR'):
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
         elif (entropy_model == 'MLIC'):
-            self.entropy_model = MLIC(N=N, M=M)
+            self.entropy_model = MLIC(N=N, M=M, slice_sizes=slice_sizes)
         else:
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 

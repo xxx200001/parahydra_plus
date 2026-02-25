@@ -115,15 +115,15 @@ class LocalContext(nn.Module):
         #* self.relative_position_table 维度: ((2 * window_size - 1) ** 2, num_heads)
         trunc_normal_(self.relative_position_table, std=0.02)
         self.softmax = nn.Softmax(dim=-1)
-        self.proj = nn.Linear(dim, dim)
-        self.mlp = MLP(in_dim=dim, hidden_dim=int(dim * mlp_ratio), out_dim=dim)
+        self.proj = nn.Linear(dim * 2, dim * 2)
+        self.mlp = MLP(in_dim=dim * 2, hidden_dim=int(dim * 2 * mlp_ratio), out_dim=dim * 2)
         self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim * 2)
         self.register_buffer("relative_position_index", build_position_index((window_size, window_size)))
         #* relative_position_index 维度为: (window_size*window_size , window_size*window_size)
         #* relative_position_index[i*Ww + j][m*Ww + n] = (i-m + Wh-1) * 2*Ww-1 + (j-n + Ww-1)
         self.attn_mask = None
-        self.fusion = nn.Conv2d(dim, dim, kernel_size=window_size)
+        self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
 
     def update_resolution(self, H, W, device, mask=None):
         """_summary_
@@ -254,15 +254,15 @@ class LocalContext(nn.Module):
         
         x = x.reshape(B * L, self.window_size, self.window_size, C).permute(0, 3, 1, 2).contiguous()
         #将x的维度调整为(B * L, C, window_size, window_size)
-        x = self.fusion(x).reshape(B, L, C)
-        #将x通过卷积层进行特征融合，由于卷积核的大小为window_size，输出通道数为C ，self.fusion(x)的维度为(B * L, C ,1,1)
-        #再将其维度调整为(B, L, C )
+        x = self.fusion(x).reshape(B, L, C * 2)
+        #将x通过卷积层进行特征融合，由于卷积核的大小为window_size，输出通道数为C * 2，self.fusion(x)的维度为(B * L, C * 2, 1, 1)
+        #再将其维度调整为(B, L, C * 2)
         x = self.proj(x)
-        #将x通过线性变换层映射为输出特征，输入通道数为C ，输出通道数为C 
-        #x的维度为(B, L, C )
+        #将x通过线性变换层映射为输出特征，输入通道数为C * 2，输出通道数为C * 2
+        #x的维度为(B, L, C * 2)
         x = x + self.mlp(self.norm2(x))
-        #对x进行LayerNorm归一化，通道数为C ，再通过MLP进行非线性变换，最后与x相加
-        #x的维度为(B, L, C )
-        x = x.permute(0, 2, 1).reshape(B, C, H, W).contiguous()
-        #将x的维度调整为(B, C , H, W)
+        #对x进行LayerNorm归一化，通道数为C * 2，再通过MLP进行非线性变换，最后与x相加
+        #x的维度为(B, L, C * 2)
+        x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+        #将x的维度调整为(B, C * 2, H, W)
         return x

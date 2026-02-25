@@ -13,30 +13,34 @@ class LinearGlobalIntraContext(nn.Module):
     def __init__(
             self,
             dim=32,
+            dim_kq=None,
             num_heads=2) -> None:
         """_summary_
         1. __init__ 方法的整体功能
         __init__ 方法是LinearGlobalIntraContext类的初始化构造函数，用于初始化LinearGlobalIntraContext类的各参数与层结构。
-        self.dim：输入特征图的通道数
+        self.dim：输出特征图的通道数（value的通道数）
+        self.dim_kq：输入特征图x1的通道数（key和query的通道数）
         self.num_heads：使用的注意力头的数量
-        self.keys：一个顺序层容器，包含两个卷积层（其中第二层进行分组卷积），用于将输入特征映射为K，输入通道数为dim，输出通道数为dim
-        self.queries：一个顺序层容器，包含两个卷积层（其中第二层进行分组卷积），用于将输入特征映射为Q，输入通道数为dim，输出通道数为dim
+        self.keys：一个顺序层容器，包含两个卷积层（其中第二层进行分组卷积），用于将输入特征映射为K，输入通道数为dim_kq，输出通道数为dim
+        self.queries：一个顺序层容器，包含两个卷积层（其中第二层进行分组卷积），用于将输入特征映射为Q，输入通道数为dim_kq，输出通道数为dim
         self.values：一个顺序层容器，包含两个卷积层（其中第二层进行分组卷积），用于将输入特征映射为V，输入通道数为dim，输出通道数为dim
         self.reprojection：一个卷积层，用于将多头注意力的输出映射为融合输出特征，输入通道数为dim，输出通道数为dim * 2
         self.mlp：一个顺序层容器，包含三个卷积层，用于对融合输出特征进行非线性变换，输入通道数为dim * 2，输出通道数为dim * 2
        2. __init__ 方法的参数
-        dim : 输入特征图的通道数,默认为32
+        dim : 输出特征图的通道数（value的通道数）,默认为32
+        dim_kq : 输入特征图x1的通道数（key和query的通道数），如果为None则等于dim
         num_heads : 使用的注意力头的数量，默认为2
         """
         super().__init__()
         self.dim = dim
+        self.dim_kq = dim_kq if dim_kq is not None else dim
         self.num_heads = num_heads
         self.keys = nn.Sequential(
-            nn.Conv2d(dim, dim, kernel_size=1, stride=1, padding=0),
+            nn.Conv2d(self.dim_kq, dim, kernel_size=1, stride=1, padding=0),
             nn.Conv2d(dim, dim, kernel_size=3, stride=1, padding=1, groups=dim)
         )
         self.queries = nn.Sequential(
-            nn.Conv2d(dim, dim, kernel_size=1, stride=1, padding=0),
+            nn.Conv2d(self.dim_kq, dim, kernel_size=1, stride=1, padding=0),
             nn.Conv2d(dim, dim, kernel_size=3, stride=1, padding=1, groups=dim)
         )
         self.values = nn.Sequential(
