@@ -25,7 +25,7 @@ class MLIC(CompressionModel):
     """
     def __init__(self, N=192,
         M=320,
-        slice_num = 4,
+        slice_sizes = None,
         context_window = 5,
         act = nn.GELU):
         """_summary_
@@ -35,33 +35,34 @@ class MLIC(CompressionModel):
         self.M:输入特征的通道数
         self.context_window:局部窗口的尺寸
         self.slice_num:通道划分的数量
-        self.slice_ch:每个划分所包含的通道数
+        self.slice_sizes:每个切片的通道数列表，支持非均匀切片
         self.h_a:超先验合成变换网络，输入为y，输出为z，输入通道数为M，输出通道数为N
         self.h_s:超先验分析变换网络，输入为z_hat，输出为超先验参数，输入通道数为N，输出通道数为M*2
         self.gaussian_conditional:高斯条件熵模型网络
-        self.local_context:一批局部空间上下文网络，输入通道数为slice_ch，输出通道数为slice_ch*2
-        self.channel_context:一批通道上下文网络，输入通道数为slice_ch*i，输出通道数为slice_ch*2，当处理第一个切片时，无效
-        self.entropy_parameters_anchor:一批用于生成锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*1，输出通道数为slice_ch*2
-        self.entropy_parameters_nonanchor:一批用于生成非锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2+slice_ch*1，输出通道数为slice_ch*2，否则输入通道数为M*2+slice_ch*2，输出通道数为slice_ch*2
-        self.lrp_anchor:一批用于预测锚点因量化而产生的潜在残差的网络，输入通道数为M+(i+1)*slice_ch，输出通道数为slice_ch
-        self.lrp_nonanchor:一批用于预测非锚点因量化而产生的潜在残差的网络，输入通道数为M+(i+1)*slice_ch，输出通道数为slice_ch
+        self.local_context:一批局部空间上下文网络，输入通道数为slice_sizes[i]，输出通道数为slice_sizes[i]*2
+        self.channel_context:一批通道上下文网络，输入通道数为sum(slice_sizes[:i])，输出通道数为slice_sizes[i]*2，当处理第一个切片时，无效
+        self.entropy_parameters_anchor:一批用于生成锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2，输出通道数为slice_sizes[i]*2，否则输入通道数为M*2+slice_sizes[i]*1，输出通道数为slice_sizes[i]*2
+        self.entropy_parameters_nonanchor:一批用于生成非锚点的熵参数网络，当处理第一个切片时，输入通道数为M*2+slice_sizes[i]*1，输出通道数为slice_sizes[i]*2，否则输入通道数为M*2+slice_sizes[i]*2，输出通道数为slice_sizes[i]*2
+        self.lrp_anchor:一批用于预测锚点因量化而产生的潜在残差的网络，输入通道数为M+sum(slice_sizes[:i+1])，输出通道数为slice_sizes[i]
+        self.lrp_nonanchor:一批用于预测非锚点因量化而产生的潜在残差的网络，输入通道数为M+sum(slice_sizes[:i+1])，输出通道数为slice_sizes[i]
         2. __init__ 方法的参数
         N:超先验网络的通道数
         M:输入特征的通道数
-        slice_num:切片的数量
+        slice_sizes:每个切片的通道数列表，支持非均匀切片
         context_window:局部窗口的尺寸
         act:激活函数，默认为GELU
         """
         super().__init__(N)
 
-        slice_ch = M // slice_num   #* slice_ch 表示在一个切片中的通道数；slice_num 表示需要划分得到的通道数  
-        assert slice_ch * slice_num == M
+        if slice_sizes is None:
+            slice_sizes = [M // 4] * 4  # 默认均匀切分
+        assert sum(slice_sizes) == M, f"slice_sizes之和({sum(slice_sizes)})必须等于M({M})"
 
         self.N = N
         self.M = M
         self.context_window = context_window
-        self.slice_num = slice_num  #* slice_num 表示需要划分得到的通道数
-        self.slice_ch = slice_ch    #* slice_ch 表示在一个切片中的通道数
+        self.slice_sizes = slice_sizes  #* 每个切片的通道数列表，支持非均匀切片
+        self.slice_num = len(slice_sizes)
 
         # self.g_a = AnalysisTransform(N=N, M=M)
         # self.g_s = SynthesisTransform(N=N, M=M)
@@ -73,34 +74,34 @@ class MLIC(CompressionModel):
         self.gaussian_conditional = GaussianConditional(None)
 
         self.local_context = nn.ModuleList(
-            LocalContext(dim=slice_ch)
-            for _ in range(slice_num)
+            LocalContext(dim=slice_sizes[i])
+            for i in range(self.slice_num)
         )
 
         # self.channel_context = Parallax_ChannelContext(in_dim = self.slice_ch , out_dim=self.slice_ch)
         self.channel_context = nn.ModuleList(
-            ChannelContext(in_dim=slice_ch * i, out_dim=slice_ch) if i else None
-            for i in range(slice_num)
+            ChannelContext(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
+            for i in range(self.slice_num)
         )
         self.entropy_parameters_anchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_ch * 1, out_dim=slice_ch * 2)
-            if i else EntropyParameters(in_dim=M * 2, out_dim=slice_ch * 2)
-            for i in range(slice_num)
+            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 1, out_dim=slice_sizes[i] * 2)
+            if i else EntropyParameters(in_dim=M * 2, out_dim=slice_sizes[i] * 2)
+            for i in range(self.slice_num)
         )
         self.entropy_parameters_nonanchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_ch * 2, out_dim=slice_ch * 2)
-            if i else EntropyParameters(in_dim=M * 2 + slice_ch * 1, out_dim=slice_ch * 2)
-            for i in range(slice_num)
+            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 2, out_dim=slice_sizes[i] * 2)
+            if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 1, out_dim=slice_sizes[i] * 2)
+            for i in range(self.slice_num)
         )
 
         # Latent Residual Prediction
         self.lrp_anchor = nn.ModuleList(
-            LatentResidualPrediction(in_dim=M + (i + 1) * slice_ch, out_dim=slice_ch)
-            for i in range(slice_num)
+            LatentResidualPrediction(in_dim=M + sum(slice_sizes[:i+1]), out_dim=slice_sizes[i])
+            for i in range(self.slice_num)
         )
         self.lrp_nonanchor = nn.ModuleList(
-            LatentResidualPrediction(in_dim=M + (i + 1) * slice_ch, out_dim=slice_ch)
-            for i in range(slice_num)
+            LatentResidualPrediction(in_dim=M + sum(slice_sizes[:i+1]), out_dim=slice_sizes[i])
+            for i in range(self.slice_num)
         )
 
 
@@ -138,8 +139,8 @@ class MLIC(CompressionModel):
         hyper_scales, hyper_means = hyper_params.chunk(2, 1) #将超先验参数分为两部分，分别为超先验的标准差和均值
         # hyper_scales的维度为（num_camera*B, M, H/16, W/16）
 
-        y_slices = y.chunk(self.slice_num, dim=1) #将y分为slice_num个部分
-        # y_slices是一个长度为slice_num的列表，每个元素是一个维度为（num_camera*B, M/slice_num, H/16, W/16）的张量
+        y_slices = torch.split(y, self.slice_sizes, dim=1) #将y按slice_sizes切分（支持非均匀切片）
+        # y_slices是一个长度为slice_num的列表，每个元素是一个维度为（num_camera*B, slice_sizes[i], H/16, W/16）的张量
         y_hat_slices = [] #初始化y_hat_slices为空列表，用于存储每个slice的预测值
         y_likelihoods = [] #初始化y_likelihoods为空列表，用于存储每个slice的似然值
         for idx, y_slice in enumerate(y_slices):#遍历每一个切片
@@ -296,7 +297,7 @@ class MLIC(CompressionModel):
     
     def _compress_ar(self,y_hat,hyper_params):
         hyper_scales, hyper_means = hyper_params.chunk(2, 1)
-        y_slices = y_hat.chunk(self.slice_num, dim=1)
+        y_slices = torch.split(y_hat, self.slice_sizes, dim=1)
         y_hat_slices = []
 
         cdf = self.gaussian_conditional.quantized_cdf.tolist()
