@@ -89,8 +89,8 @@ class MLIC(CompressionModel):
             for i in range(self.slice_num)
         )
         self.entropy_parameters_nonanchor = nn.ModuleList(
-            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 2, out_dim=slice_sizes[i] * 2)
-            if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 1, out_dim=slice_sizes[i] * 2)
+            EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 3, out_dim=slice_sizes[i] * 2)
+            if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 2, out_dim=slice_sizes[i] * 2)
             for i in range(self.slice_num)
         )
 
