@@ -19,19 +19,19 @@ from parahydra_plus.lib.transform.synthesis import Para_SynthesisTransform
 from parahydra_plus.models.MLIC import MLIC
 
 class ParaHydra_plus(nn.Module):
-    def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR', skff_type = "identity"):
+    def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR', skff_type = "identity", slice_sizes = None):
         super().__init__()
         self.num_camera = num_camera
         self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
         self.N = N
 
-        self.decoder = Para_SynthesisTransform(N=N, M=M, num_camera = num_camera, skff_type=skff_type)  
+        self.decoder = Para_SynthesisTransform(N=N, M=M, num_camera = num_camera, skff_type=skff_type)
 
         if(entropy_model == 'AR'):
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
         elif (entropy_model == 'MLIC'):
-            self.entropy_model = MLIC(N=N, M=M )
+            self.entropy_model = MLIC(N=N, M=M, slice_sizes=slice_sizes)
         else:
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 

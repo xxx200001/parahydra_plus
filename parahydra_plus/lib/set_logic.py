@@ -110,10 +110,11 @@ def set_loss(device, args):
 
 def set_model(args):
     net = None
+    slice_sizes = getattr(args, 'slice_sizes', None)
     if args.model_name == "ParaHydra_plus":
-        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera,entropy_model=args.entropy_model, skff_type=args.skff_type)
+        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC":
-        net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model)
+        net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC_checkboard":
         net = LDMIC_checkboard(N=args.N, M=args.M, num_camera=args.num_camera)
     return net
@@ -299,6 +300,10 @@ def parse_args(argv):
         default='MLIC',
         #
         help="The name of entropy model"
+    )
+    parser.add_argument(
+        "--slice_sizes", type=int, nargs='+', default=None,
+        help="非均匀通道切片大小，例如 --slice_sizes 64 64 32 32，默认均匀切分"
     )
     parser.add_argument(
         "--encoder", type=str,
