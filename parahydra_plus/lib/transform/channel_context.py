@@ -62,7 +62,7 @@ class ChannelContext_BiWKV(nn.Module):
         super().__init__()
         self.in_channel = in_channel
         self.out_channel = out_channel
-
+        self.resolution = None
         self.key = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.key表示: 键分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的key表示
         self.value = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.value表示: 值分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的value表示
         self.receptance = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.receptance表示: 门控分支线性映射层；维度为: 线性层(C→C)；#* 生成每个token每个通道的接收强度
@@ -106,9 +106,11 @@ class ChannelContext_BiWKV(nn.Module):
         #! OmniShift首次使用背景: 外部模块，通常对(B,C,H,W)特征图执行空间位移/卷积式混合；输出形状保持不变
         # x = rearrange(x, "b c h w -> b c (h w)")  # x表示: 恢复为序列布局的特征；维度为: (B, T, C)，其中T=H*W；x[b, t, c]表示: 第b个样本第t个空间token的第c个通道特征
         # #* 维度重排: 输入(B,C,H,W) → 输出(B,C,H*W)；
-        if self.resolution is None:
-            B,C,H,W = x.shape
-            self.resolution = (H,W)
+        B, C, H, W = x.shape
+
+        # 自动同步当前分辨率
+        if self.resolution is None or tuple(self.resolution) != (H, W):
+            self.resolution = (H, W)
         k = self.key(x)  # k表示: 键特征序列；维度为: (B, T, C)；k[b, t, c]表示: 第b个样本第t个token在第c通道上的key值，元素类型float
         v = self.value(x)  # v表示: 值特征序列；维度为: (B, T, C)；v[b, t, c]表示: 第b个样本第t个token在第c通道上的value值，元素类型float
         r = self.receptance(x)  # r表示: 门控分支的未归一化响应；维度为: (B, T, C)；r[b, t, c]表示: 第b个样本第t个token第c通道的接收强度logit，元素类型float
@@ -134,5 +136,5 @@ class ChannelContext_BiWKV(nn.Module):
             h=self.resolution[0],
             w=self.resolution[1]
         )
-        x = self.fusion(x)
+        x = self.fushion(x)
         return x  # 返回值表示: 完成空间混合与双向上下文建模后的输出序列；维度为: (B, T, C)；可直接送入后续网络层
