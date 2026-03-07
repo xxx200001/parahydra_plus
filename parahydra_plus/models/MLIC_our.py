@@ -81,7 +81,7 @@ class MLIC_our(CompressionModel):
         # self.channel_context = Parallax_ChannelContext(in_dim = self.slice_ch , out_dim=self.slice_ch)
         if kwargs and kwargs.get("channel_context") == 'ChannelContext_BiWKV':
             self.channel_context = nn.ModuleList(
-                ChannelContext_BiWKV(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
+                ChannelContext_BiWKV(in_channel=sum(slice_sizes[:i]), out_channel=slice_sizes[i]) if i else None
                 for i in range(self.slice_num)
             )
         else:

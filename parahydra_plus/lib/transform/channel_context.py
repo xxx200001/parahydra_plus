@@ -50,7 +50,7 @@ class ChannelContext_BiWKV(nn.Module):
     """_summary_
     ChannelContext类实现了通道空间上下文模块g_ch,用来提取y_<i的上下文信息
     """
-    def __init__(self, in_channel, out_channel,resolution) -> None:
+    def __init__(self, in_channel, out_channel) -> None:
         """_summary_
         1. __init__ 方法的整体功能
         __init__ 方法是ChannelContext类的初始化构造函数，用于初始化ChannelContext类的层结构。
@@ -62,11 +62,10 @@ class ChannelContext_BiWKV(nn.Module):
         super().__init__()
         self.in_channel = in_channel
         self.out_channel = out_channel
-        self.resolution = resolution
-        attn_dim = self.resolution[0] * self.resolution[1] 
-        self.key = nn.Linear(attn_dim, attn_dim, bias=False)  # self.key表示: 键分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的key表示
-        self.value = nn.Linear(attn_dim, attn_dim, bias=False)  # self.value表示: 值分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的value表示
-        self.receptance = nn.Linear(attn_dim, attn_dim, bias=False)  # self.receptance表示: 门控分支线性映射层；维度为: 线性层(C→C)；#* 生成每个token每个通道的接收强度
+
+        self.key = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.key表示: 键分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的key表示
+        self.value = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.value表示: 值分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的value表示
+        self.receptance = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.receptance表示: 门控分支线性映射层；维度为: 线性层(C→C)；#* 生成每个token每个通道的接收强度
         #self.output = nn.Linear(attn_dim, dim, bias=False)  # self.output表示: 输出投影层；维度为: 线性层(C→C)；#* 将聚合后的上下文特征映射回原始通道空间
 
         self.decay = nn.Parameter(torch.randn((self.in_channel,)))  # self.decay表示: 双向WKV的逐通道衰减参数；维度为: (C,)；self.decay[c]表示: 第c个通道的衰减系数，元素类型float32/float16取决于模型精度
@@ -105,30 +104,35 @@ class ChannelContext_BiWKV(nn.Module):
         # x = self.omni_shift(x)  # x表示: 经过空间位移后的二维特征图；维度为: (B, C, H, W)；x[b, c, h, w]表示: 融合了邻域信息后的局部增强特征
         #* 作用: 在二维平面上引入局部邻域交互，增强空间上下文感知能力
         #! OmniShift首次使用背景: 外部模块，通常对(B,C,H,W)特征图执行空间位移/卷积式混合；输出形状保持不变
-        x = rearrange(x, "b c h w -> b c (h w)")  # x表示: 恢复为序列布局的特征；维度为: (B, T, C)，其中T=H*W；x[b, t, c]表示: 第b个样本第t个空间token的第c个通道特征
-        #* 维度重排: 输入(B,C,H,W) → 输出(B,C,H*W)；将二维空间位置按扫描顺序展平成长度T的token序列
-        #* 语义变化: 从“图像网格上的特征图”变为“适合序列上下文聚合的token表示”
-
+        # x = rearrange(x, "b c h w -> b c (h w)")  # x表示: 恢复为序列布局的特征；维度为: (B, T, C)，其中T=H*W；x[b, t, c]表示: 第b个样本第t个空间token的第c个通道特征
+        # #* 维度重排: 输入(B,C,H,W) → 输出(B,C,H*W)；
+        if self.resolution is None:
+            B,C,H,W = x.shape
+            self.resolution = (H,W)
         k = self.key(x)  # k表示: 键特征序列；维度为: (B, T, C)；k[b, t, c]表示: 第b个样本第t个token在第c通道上的key值，元素类型float
         v = self.value(x)  # v表示: 值特征序列；维度为: (B, T, C)；v[b, t, c]表示: 第b个样本第t个token在第c通道上的value值，元素类型float
         r = self.receptance(x)  # r表示: 门控分支的未归一化响应；维度为: (B, T, C)；r[b, t, c]表示: 第b个样本第t个token第c通道的接收强度logit，元素类型float
         sr = torch.sigmoid(r)  # sr表示: 经过sigmoid后的门控系数；维度为: (B, T, C)；sr[b, t, c]表示: 第b个样本第t个token第c通道的门控权重，取值范围(0,1)
         #* 作用: 将无限实数映射到0到1之间，形成软门控，控制上下文信息注入强弱
         #! 数值提醒: 若r绝对值过大，sigmoid会趋于饱和并导致梯度变小；可通过权重初始化、归一化或学习率控制缓解
-
-        return sr, k, v  # 返回值表示: 门控系数、键特征和值特征；维度分别为: (B,T,C)、(B,T,C)、(B,T,C)；供forward中的双向WKV聚合使用
+        k = rearrange(k, "b c h w -> b c (h w)")
+        v = rearrange(v, "b c h w -> b c (h w)")
+        sr = rearrange(sr, "b c h w -> b c (h w)")
+        return sr, k, v  # 返回值表示: 门控系数、键特征和值特征；维度分别为: (B,C,T)、(B,C,T)、(B,C,T)；供forward中的双向WKV聚合使用
         #* 代码块结束后核心量说明: sr为门控权重，k为上下文索引特征，v为被聚合内容；三者形状一致，均保持token级表示
 
     def forward(self, x):
         """_summary_
 
         """
-        sr, k, v = self.jit_func(x)
+        sr, k, v = self.jit_func(x) #* x: (B,C,T)
         x = RUN_BiWKV4(self.decay / self.in_channel, self.boost / self.in_channel, k, v)
         x = sr * x  # x表示: 经过门控调制后的上下文特征；维度为: (B, C, T)；
-
-        x = self.output(x)  # x表示: 最终输出特征序列；维度为: (B, C, T)；x[b, t, c]表示: 第b个样本第t个token第c通道的输出特征，元素类型float
-        #* 作用: 对门控后的上下文特征做线性变换，增强表达能力并对齐输出通道空间
-        x = rearrange(x, "b c (h w) -> b c h w")
+        x = rearrange(
+            x,
+            "b c (h w) -> b c h w",
+            h=self.resolution[0],
+            w=self.resolution[1]
+        )
         x = self.fusion(x)
         return x  # 返回值表示: 完成空间混合与双向上下文建模后的输出序列；维度为: (B, T, C)；可直接送入后续网络层

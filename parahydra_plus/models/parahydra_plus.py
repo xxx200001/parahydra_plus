@@ -46,6 +46,7 @@ class ParaHydra_plus(nn.Module):
 
         x = torch.cat(x, dim=0) #* 按照第一维进行拼接
         #* x 的维度为: (batch_size*num_camera, C,H,W)
+        
         y = self.encoder(x)
         y_ste,y_likelihoods,z_likelihoods = self.entropy_model(y)
 
