@@ -18,7 +18,8 @@
 #define CHANNEL_LEN 16 // CHANNEL_LEN表示: 预设的通道分组长度常量；维度为: 标量宏常量int；当前 forward kernel 片段中未直接使用可能供其他 kernel 或优化路径使用
 #define EPS (1e-6) // EPS表示: 分母稳定项常量；维度为: 标量宏常量float；用于避免除零与极小分母导致的数值不稳定
 #define TOKEN_SPLIT 32 // the number of split tokens // TOKEN_SPLIT表示: 每个序列在 kernel 内部被划分的 token 分块数；维度为: 标量宏常量int；用于 warp 级并行分块处理序列
-
+// #define CHANNEL_LEN 16  //* zht 改
+// #define TOKEN_SPLIT 8  //* zht 改
 
 template <typename scalar_t> // #* 模板声明: 支持不同数值类型的 CUDA kernel如 float/half/bfloat16 等；具体实例化由上层 dispatch 决定
 __global__ void biwkv4_cuda_forward_kernel( // #* CUDA 前向 kernel: 计算 BiWKV4 双向 WKV 线性注意力的前向输出
