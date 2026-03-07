@@ -12,14 +12,14 @@ from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.transform.analysis import HyperAnalysis
 from parahydra_plus.lib.transform.synthesis import HyperSynthesis
 from parahydra_plus.lib.transform.local_context import LocalContext
-from parahydra_plus.lib.transform.channel_context import ChannelContext
+from parahydra_plus.lib.transform.channel_context import ChannelContext,ChannelContext_BiWKV
 from parahydra_plus.lib.transform.entropy import EntropyParameters
 from parahydra_plus.lib.transform.quantization import LatentResidualPrediction
 from parahydra_plus.lib.ckbd import ckbd_anchor,ckbd_nonanchor,ckbd_split,compress_anchor,compress_nonanchor,\
 decompress_anchor,decompress_nonanchor,ckbd_merge
 
 
-class MLIC(CompressionModel):
+class MLIC_our(CompressionModel):
     """_summary_
     MLIC类实现了一种熵模型
     """
@@ -27,7 +27,7 @@ class MLIC(CompressionModel):
         M=320,
         slice_sizes = None,
         context_window = 5,
-        act = nn.GELU):
+        act = nn.GELU, **kwargs):
         """_summary_
         1. __init__ 方法的整体功能
         __init__ 方法是 MLIC类的初始化构造函数，用于初始 MLIC类的各参数与层结构。
@@ -79,10 +79,16 @@ class MLIC(CompressionModel):
         )
 
         # self.channel_context = Parallax_ChannelContext(in_dim = self.slice_ch , out_dim=self.slice_ch)
-        self.channel_context = nn.ModuleList(
-            ChannelContext(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
-            for i in range(self.slice_num)
-        )
+        if kwargs and kwargs.get("channel_context") == 'ChannelContext_BiWKV':
+            self.channel_context = nn.ModuleList(
+                ChannelContext_BiWKV(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
+                for i in range(self.slice_num)
+            )
+        else:
+            self.channel_context = nn.ModuleList(
+                ChannelContext(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
+                for i in range(self.slice_num)
+            )
         self.entropy_parameters_anchor = nn.ModuleList(
             EntropyParameters(in_dim=M * 2 + slice_sizes[i] * 1, out_dim=slice_sizes[i] * 2)
             if i else EntropyParameters(in_dim=M * 2, out_dim=slice_sizes[i] * 2)

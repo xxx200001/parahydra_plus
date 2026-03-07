@@ -112,7 +112,8 @@ def set_model(args):
     net = None
     slice_sizes = getattr(args, 'slice_sizes', None)
     if args.model_name == "ParaHydra_plus":
-        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes)
+        net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes,
+                             channel_context = args.channel_context)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC_checkboard":
@@ -319,8 +320,8 @@ def parse_args(argv):
     )
     
     parser.add_argument(
-        "--channel_context_name", type=str,
-         default='Parallax_ChannelContext',
+        "--channel_context", type=str,
+         default='channel_context',
         #default='Parallax_ChannelContext_new',
         #
         help="The name of channel_context_name in entropy model"
