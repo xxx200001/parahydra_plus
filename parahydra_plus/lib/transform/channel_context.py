@@ -47,29 +47,38 @@ class ChannelContext(nn.Module):
         return channel_params
 
 class ChannelContext_BiWKV(nn.Module):
-    """_summary_
-    ChannelContext类实现了通道空间上下文模块g_ch,用来提取y_<i的上下文信息
+    """
+    通道维上下文模块：在通道维（C）上做 BiWKV 序列建模。
+
+    与 LALIC 的 SpatialMix_BiV4 不同，此模块将 k,v 以 (B, C, T) 传入 BiWKV4 kernel，
+    使 kernel 把 C 当作"序列维"（num_tokens），把 T=H*W 当作"通道维"（num_channels）。
+    这样 BiWKV 在通道方向做双向递推聚合，每个像素位置独立地获得通道间上下文。
+
+    CUDA kernel 维度映射：
+        kernel param  |  标准 LALIC 用法     |  本模块（channel-wise）
+        ------------- | ------------------- | ----------------------
+        batch_size    |  B                  |  B
+        num_tokens    |  T (H*W, 序列维)    |  C (通道数, 序列维)
+        num_channels  |  C (通道数, 特征维)  |  T (H*W, 特征维)
+        w, u 长度     |  C                  |  T
+
+    decay/boost 使用可学习的 16x16 2D 空间图，forward 时通过双线性插值
+    适配到实际 (H, W) 分辨率，使每个像素位置拥有独立的衰减/增益值。
     """
     def __init__(self, in_channel, out_channel) -> None:
-        """_summary_
-        1. __init__ 方法的整体功能
-        __init__ 方法是ChannelContext类的初始化构造函数，用于初始化ChannelContext类的层结构。
-        self.fusion：一个顺序层容器，包含三个卷积层，用于将输入特征映射为输出特征，每两个卷积层之间有GELU激活函数
-       2. __init__ 方法的参数
-        in_dim：输入特征图的通道数
-        out_dim：输出特征图的通道数的1/4 
-        """
         super().__init__()
         self.in_channel = in_channel
         self.out_channel = out_channel
         self.resolution = None
-        self.key = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.key表示: 键分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的key表示
-        self.value = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.value表示: 值分支线性映射层；维度为: 线性层(C→C)；#* 将输入特征映射为上下文聚合所需的value表示
-        self.receptance = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)  # self.receptance表示: 门控分支线性映射层；维度为: 线性层(C→C)；#* 生成每个token每个通道的接收强度
-        #self.output = nn.Linear(attn_dim, dim, bias=False)  # self.output表示: 输出投影层；维度为: 线性层(C→C)；#* 将聚合后的上下文特征映射回原始通道空间
+        self.key = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)
+        self.value = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)
+        self.receptance = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)
 
-        self.decay = nn.Parameter(torch.randn((self.in_channel,)))  # self.decay表示: 双向WKV的逐通道衰减参数；维度为: (C,)；self.decay[c]表示: 第c个通道的衰减系数，元素类型float32/float16取决于模型精度
-        self.boost = nn.Parameter(torch.randn((self.in_channel,)))  # self.boost表示: 双向WKV的逐通道增益参数；维度为: (C,)；self.boost[c]表示: 第c个通道的响应增强系数，元素类型float32/float16取决于模型精度
+        # decay/boost 为可学习的 2D 空间图 (1, 1, 16, 16)
+        # forward 时通过 F.interpolate 双线性插值到实际 (H, W)，flatten 成 (T,)
+        # kernel 以 _c = idx % num_channels 索引 w[_c]，每个像素有独立的衰减/增益
+        self.decay_map = nn.Parameter(torch.randn(1, 1, 16, 16))
+        self.boost_map = nn.Parameter(torch.randn(1, 1, 16, 16))
         self.fushion = nn.Sequential(
             nn.Conv2d(self.in_channel, self.out_channel, kernel_size=3, stride=1, padding=1),
         )
@@ -124,17 +133,28 @@ class ChannelContext_BiWKV(nn.Module):
         #* 代码块结束后核心量说明: sr为门控权重，k为上下文索引特征，v为被聚合内容；三者形状一致，均保持token级表示
 
     def forward(self, x):
-        """_summary_
+        sr, k, v = self.jit_func(x)  # k, v, sr: (B, C, T)  其中 T=H*W
 
-        """
-        sr, k, v = self.jit_func(x) #* x: (B,C,T)
-        x = RUN_BiWKV4(self.decay / self.in_channel, self.boost / self.in_channel, k, v)
-        x = sr * x  # x表示: 经过门控调制后的上下文特征；维度为: (B, C, T)；
-        x = rearrange(
-            x,
-            "b c (h w) -> b c h w",
-            h=self.resolution[0],
-            w=self.resolution[1]
-        )
+        B, C, T = k.shape
+        H, W = self.resolution
+        # Channel-wise BiWKV：kernel 视角下 num_tokens=C, num_channels=T
+        # kernel 要求 num_channels (=T) 能被 CHANNEL_LEN(=16) 整除
+        assert T % 16 == 0, f"H*W={T} must be divisible by 16 for BiWKV4 CUDA kernel"
+
+        # 将 16x16 可学习空间图插值到实际 (H, W)，flatten 成 (T,)
+        # 每个像素位置获得独立的 decay/boost 值
+        decay_w = F.interpolate(
+            self.decay_map, size=(H, W), mode='bilinear', align_corners=False
+        ).flatten()  # (T,)
+        boost_u = F.interpolate(
+            self.boost_map, size=(H, W), mode='bilinear', align_corners=False
+        ).flatten()  # (T,)
+
+        # 传入 (B, C, T)：kernel 把 C 当序列做双向递推，T 当特征维
+        # 除以 T 归一化衰减/增益幅度
+        x = RUN_BiWKV4(decay_w / T, boost_u / T, k, v)  # 输出 (B, C, T)
+
+        x = sr * x  # 门控调制
+        x = rearrange(x, "b c (h w) -> b c h w", h=H, w=W)
         x = self.fushion(x)
-        return x  # 返回值表示: 完成空间混合与双向上下文建模后的输出序列；维度为: (B, T, C)；可直接送入后续网络层
+        return x
