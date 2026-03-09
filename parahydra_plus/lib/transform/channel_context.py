@@ -62,8 +62,7 @@ class ChannelContext_BiWKV(nn.Module):
         num_channels  |  C (通道数, 特征维)  |  T (H*W, 特征维)
         w, u 长度     |  C                  |  T
 
-    decay/boost 使用可学习的 16x16 2D 空间图，forward 时通过双线性插值
-    适配到实际 (H, W) 分辨率，使每个像素位置拥有独立的衰减/增益值。
+    RWKV-6
     """
     def __init__(self, in_channel, out_channel) -> None:
         super().__init__()
@@ -74,11 +73,18 @@ class ChannelContext_BiWKV(nn.Module):
         self.value = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)
         self.receptance = nn.Conv2d(self.in_channel, self.in_channel, kernel_size=3, stride=1, padding=1)
 
-        # decay/boost 为可学习的 2D 空间图 (1, 1, 16, 16)
-        # forward 时通过 F.interpolate 双线性插值到实际 (H, W)，flatten 成 (T,)
-        # kernel 以 _c = idx % num_channels 索引 w[_c]，每个像素有独立的衰减/增益
-        self.decay_map = nn.Parameter(torch.randn(1, 1, 16, 16))
-        self.boost_map = nn.Parameter(torch.randn(1, 1, 16, 16))
+        #（RWKV-6）
+        hidden_dim = max(in_channel // 4, 16)
+        self.decay_proj = nn.Sequential(
+            nn.Conv2d(in_channel, hidden_dim, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_dim, 1, kernel_size=1),  # -> (B, 1, H, W)
+        )
+        self.boost_proj = nn.Sequential(
+            nn.Conv2d(in_channel, hidden_dim, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_dim, 1, kernel_size=1),  # -> (B, 1, H, W)
+        )
         self.fushion = nn.Sequential(
             nn.Conv2d(self.in_channel, self.out_channel, kernel_size=3, stride=1, padding=1),
         )
@@ -141,18 +147,18 @@ class ChannelContext_BiWKV(nn.Module):
         # kernel 要求 num_channels (=T) 能被 CHANNEL_LEN(=16) 整除
         assert T % 16 == 0, f"H*W={T} must be divisible by 16 for BiWKV4 CUDA kernel"
 
-        # 将 16x16 可学习空间图插值到实际 (H, W)，flatten 成 (T,)
-        # 每个像素位置获得独立的 decay/boost 值
-        decay_w = F.interpolate(
-            self.decay_map, size=(H, W), mode='bilinear', align_corners=False
-        ).flatten()  # (T,)
-        boost_u = F.interpolate(
-            self.boost_map, size=(H, W), mode='bilinear', align_corners=False
-        ).flatten()  # (T,)
+        # 从输入特征动态生成
+        # x_2d: (B, C, H, W) -> decay/boost: (B, 1, H, W)
+        x_2d = rearrange(k, "b c (h w) -> b c h w", h=H, w=W)
+        decay_map = self.decay_proj(x_2d)          # (B, 1, H, W)
+        boost_map = self.boost_proj(x_2d)          # (B, 1, H, W)
+
+        # BiWKV4 kernel 要求 w/u 为 (T,) 向量，在 batch 维取均值
+        decay_w = decay_map.mean(dim=0).reshape(T)  # (T,)
+        boost_u = boost_map.mean(dim=0).reshape(T)  # (T,)
 
         # 传入 (B, C, T)：kernel 把 C 当序列做双向递推，T 当特征维
-        # 除以 T 归一化衰减/增益幅度
-        x = RUN_BiWKV4(decay_w / T, boost_u / T, k, v)  # 输出 (B, C, T)
+        x = RUN_BiWKV4(-torch.exp(decay_w) / T, boost_u / T, k, v)  # 输出 (B, C, T)
 
         x = sr * x  # 门控调制
         x = rearrange(x, "b c (h w) -> b c h w", h=H, w=W)
