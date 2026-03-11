@@ -284,26 +284,51 @@ class MLIC_our(CompressionModel):
                 self.local_context[i].update_resolution(H, W, next(self.parameters()).device, mask=self.local_context[0].attn_mask)
 
     def compress(self, x):
-        torch.cuda.synchronize()
+        """_summary_
+        x的维度为（num_camera*B, M, H/16, W/16）; 其中H 表示原始输入图像的高度，W 表示 原始输入图像的宽度
+        """
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         start_time = time.time()
-        y = x
+        self.update_resolutions(x.size(2) , x.size(3) )
+        # y = self.g_a(x)
+        y = x 
+        #y的维度为（num_camera*B, M, H/16, W/16）
         z = self.h_a(y)
+        #z的维度为（num_camera*B, N, H/64, W/64）
         z_strings = self.entropy_bottleneck.compress(z)
-        z_hat = self.entropy_bottleneck.decompress(z_strings, z.size()[-2:])
-        hyper_params = self.h_s(z_hat)
-        y_strings = []
+        #print(f'len(z_strings) is {len(z_strings)}')
+        
+        #* z_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
+        z_hat = self.entropy_bottleneck.decompress(z_strings, z.size()[-2:])    #* z_hat 维度为 (num_camera*B, N, H/64, W/64) ; 表示 解压缩得到的量化z
+        hyper_params = self.h_s(z_hat)  #hyper_params的维度为（num_camera*B, M*2, H/16, W/16）
+        y_strings=[]
         for i in range(y.size(0)):
-            y_string = self._compress_ar(y[i:i+1], hyper_params[i:i+1])
+            y_string = self._compress_one(y[i:i+1], hyper_params[i:i+1])    #* y[i:i+1]的维度为: (1, M, H/16, W/16); hyper_params[i:i+1]的维度为: (1, M, H/16, W/16)
             y_strings.append(y_string)
-        torch.cuda.synchronize()
+        
+        #* y_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         end_time = time.time()
 
         cost_time = end_time - start_time
         return y_strings, z_strings, z_hat
-    
-    def _compress_ar(self,y_hat,hyper_params):
+        
+        
+    def _compress_one(self, y, hyper_params):    
+        """
+        功能: 压缩一个样本符号，得到其对应的码流
+        y的维度为(1,M, H/16, W/16)
+        hyper_params的维度为(1,M*2, H/16, W/16)
+        
+        """
+        
         hyper_scales, hyper_means = hyper_params.chunk(2, 1)
-        y_slices = torch.split(y_hat, self.slice_sizes, dim=1)
+        #hyper_scales 的维度是 (1, M, H/16, W/16); hyper_means 的维度是 (1, M, H/16, W/16)
+        
+        y_slices = y.chunk(self.slice_num, dim=1)
+        #* y_slices是一个长度为slice_num的列表，每个元素是一个维度为(1, M/slice_num = slice_ch, H/16, W/16)的张量
         y_hat_slices = []
 
         cdf = self.gaussian_conditional.quantized_cdf.tolist()
@@ -312,88 +337,124 @@ class MLIC_our(CompressionModel):
         encoder = BufferedRansEncoder()
         symbols_list = []
         indexes_list = []
-        
+        y_strings = []        
 
         for idx, y_slice in enumerate(y_slices):
             slice_anchor, slice_nonanchor = ckbd_split(y_slice)
+            #* slice_anchor 和 slice_nonanchor的维度为(1, slice_ch H/16, W/16) 
+            #* 对于当前循环， y_hat_slices : 是一个长度为 idx的列表，列表中每个元素的维度为 （1, slice_ch, H/16, W/16）
             if idx == 0:
                 # Anchor
                 params_anchor = self.entropy_parameters_anchor[idx](hyper_params)
+                # params_anchor的维度为（1, slice_ch*2, H/16, W/16）
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
                 means_anchor = ckbd_anchor(means_anchor)
+                # means_anchor的维度为(1, slice_ch, H/16, W/16)
+                
                 # round and compress anchor
                 slice_anchor = compress_anchor(self.gaussian_conditional, slice_anchor, scales_anchor, means_anchor, symbols_list, indexes_list)
+                #* slice_anchor 的维度为(1,slice_ch, H/16, W/16), 表示经过量化压缩后的 anchor部分
+                
                 # predict residuals caused by round
                 lrp_anchor = self.lrp_anchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_anchor]), dim=1))
-                slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
+                # lrp_anchor的维度为(1,slice_ch, H/16, W/16)
+                slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)   #* 将残差加到anchor上面去
+                #* slice_anchor 的维度为(1, slice_ch, H/16, W/16)
+                
                 # Non-anchor
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
+                # local_ctx的维度为(1, slice_ch, H/16, W/16)
                 params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
+                # params_nonanchor的维度为(1, slice_ch*2, H/16, W/16)
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                #* scales_nonanchor, means_nonanchor 的维度均为:(1,slice_ch, H/16, W/16)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                #* scales_nonanchor, means_nonanchor 的维度均为:(1,slice_ch, H/16, W/16)
                 # round and compress nonanchor
+                #* slice_nonanchor (1,slice_ch, H/16, W/16)
                 slice_nonanchor = compress_nonanchor(self.gaussian_conditional, slice_nonanchor, scales_nonanchor, means_nonanchor, symbols_list, indexes_list)
+                #* slice_nonanchor 的维度为(1, slice_ch, H/16, W/16), 表示非锚点部分的压缩量化
+                y_hat_slice = slice_anchor + slice_nonanchor    #* 将anchor和非anchor的部分相加，就得到了当前这个slice的全部内容
                 # predict residuals caused by round
-                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_nonanchor + slice_anchor]), dim=1))
-                slice_nonanchor = slice_nonanchor + ckbd_nonanchor(lrp_nonanchor)
-                y_hat_slices.append(slice_nonanchor + slice_anchor)
+                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [y_hat_slice]), dim=1))
+                y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+                #* y_hat_slice 的维度为(1, slice_ch, H/16, W/16)
+                y_hat_slices.append(y_hat_slice)
 
             else:
                 # Anchor
+                #*torch.cat(y_hat_slices, dim=1) 得到的变量的维度为: （1, slice_ch*idx, H/16, W/16）
                 channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
                 params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
+                #* params_anchor的维度为(1, slice_ch*2, H/16, W/16)
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                #* scales_anchor, means_anchor 的维度均为: (1, slice_ch, H/16, W/16)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
                 means_anchor = ckbd_anchor(means_anchor)
+                #* scales_anchor, means_anchor 的维度均为: (1, slice_ch, H/16, W/16)
                 # round and compress anchor
                 slice_anchor = compress_anchor(self.gaussian_conditional, slice_anchor, scales_anchor, means_anchor, symbols_list, indexes_list)
+                #* slice_anchor 的维度为(1,slice_ch, H/16, W/16), 表示经过量化压缩后的 anchor部分
                 # predict residuals caused by round
                 lrp_anchor = self.lrp_anchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_anchor]), dim=1))
-                slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
-                # Non-anchor
+                slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)   #* 将残差加到当前slice的anchor上来修正
+                #* slice_anchor的维度为(1, slice_ch, H/16, W/16)
+                
+                #* 下面对当前切片的Non-anchor(Use spatial context, channel context and hyper params)
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
-                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                #* local_ctx (1,  slice_ch, H/16, W/16)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx,channel_ctx, hyper_params], dim=1))
+                #* params_nonanchor的维度(1, slice_ch*2, H/16, W/16)
+                
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                #* scales_nonanchor, means_nonanchor的维度均为(1, slice_ch, H/16, W/16)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                #* scales_nonanchor, means_nonanchor的维度均为(1, slice_ch, H/16, W/16)
                 # round and compress nonanchor
                 slice_nonanchor = compress_nonanchor(self.gaussian_conditional, slice_nonanchor, scales_nonanchor, means_nonanchor, symbols_list, indexes_list)
+                y_hat_slice = slice_anchor + slice_nonanchor
                 # predict residuals caused by round
-                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_nonanchor + slice_anchor]), dim=1))
-                slice_nonanchor = slice_nonanchor + ckbd_nonanchor(lrp_nonanchor)
-                y_hat_slices.append(slice_nonanchor + slice_anchor)
-
+                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [y_hat_slice]), dim=1))
+                y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+                y_hat_slices.append(y_hat_slice)
+        
+        #* 至此:  y_hat_slices : 是一个长度为 slice_num 的列表，列表中每个元素的维度为 (1, slice_ch, H/16, W/16)
+        #* symbols_list  是一个长度为: (slice_num * slice_ch * H//16 * W//32 * 2) 的列表
         encoder.encode_with_indexes(symbols_list, indexes_list, cdf, cdf_lengths, offsets)
         y_string = encoder.flush()
         return y_string
     
     def decompress(self, strings, shape):
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         start_time = time.time()
         y_hat = []
-        z_strings = strings[1]
+        z_strings = strings[1]  #* #* z_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
         z_hat = self.entropy_bottleneck.decompress(z_strings, shape)
         self.update_resolutions(z_hat.size(2) * 4, z_hat.size(3) * 4)
         hyper_params = self.h_s(z_hat)
+        #* y_strings = strings[0], 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
         for i, y_string in enumerate(strings[0]):
-            y = self._decompress_ar(y_string, hyper_params[i:i+1])
+            y = self._decompress_one(y_string, hyper_params[i:i+1])
             y_hat.append(y)
         y_hat = torch.cat(y_hat, dim=0)
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         end_time = time.time()
 
         cost_time = end_time - start_time
         return y_hat
     
-    def _decompress_ar(self,strings,hyper_params):
+    def _decompress_one(self,strings,hyper_params):
         hyper_scales, hyper_means = hyper_params.chunk(2, 1)
         y_hat_slices = []
         y_strings = strings
@@ -426,15 +487,16 @@ class MLIC_our(CompressionModel):
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
                 # decompress non-anchor
                 slice_nonanchor = decompress_nonanchor(self.gaussian_conditional, scales_nonanchor, means_nonanchor, decoder, cdf, cdf_lengths, offsets)
+                y_hat_slice = slice_anchor + slice_nonanchor    #* 将anchor和非anchor的部分相加，就得到了当前这个slice的全部内容
                 # predict residuals caused by round
-                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_nonanchor + slice_anchor]), dim=1))
-                slice_nonanchor = slice_nonanchor + ckbd_nonanchor(lrp_nonanchor)
-                y_hat_slices.append(slice_nonanchor + slice_anchor)
+                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [y_hat_slice]), dim=1))
+                y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+                y_hat_slices.append(y_hat_slice)
 
             else:
                 # Anchor
-                channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
-                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
+                channel_ctx = self.channel_context(torch.cat(y_hat_slices, dim=1))
+                params_anchor = self.entropy_parameters_anchor[1](torch.cat([ channel_ctx, hyper_params], dim=1))
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
@@ -446,51 +508,52 @@ class MLIC_our(CompressionModel):
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
                 # Non-anchor
+                global_ctx = self.global_context(channel_ctx, slice_anchor)
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
-                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                params_nonanchor = self.entropy_parameters_nonanchor[1](torch.cat([global_ctx, local_ctx, channel_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
                 # decompress non-anchor
                 slice_nonanchor = decompress_nonanchor(self.gaussian_conditional, scales_nonanchor, means_nonanchor, decoder, cdf, cdf_lengths, offsets)
+                y_hat_slice = slice_anchor + slice_nonanchor    #* 将anchor和非anchor的部分相加，就得到了当前这个slice的全部内容
                 # predict residuals caused by round
-                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_nonanchor + slice_anchor]), dim=1))
-                slice_nonanchor = slice_nonanchor + ckbd_nonanchor(lrp_nonanchor)
-                y_hat_slices.append(slice_nonanchor + slice_anchor)
+                lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat(([hyper_means] + y_hat_slices + [y_hat_slice]), dim=1))
+                y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+                y_hat_slices.append(y_hat_slice)
 
         y_hat = torch.cat(y_hat_slices, dim=1)
         return y_hat
     
-    def load_state_dict(self, state_dict):
-        # 手动过滤掉 checkpoint 中不存在的 buffer key
-        buffer_list = ["_quantized_cdf", "_offset", "_cdf_length", "scale_table"]
-        prefix = "entropy_model.gaussian_conditional"
-
-        # 只保留存在于 state_dict 的 buffer 名
-        available_buffers = [
-            b for b in buffer_list if f"{prefix}.{b}" in state_dict
-        ]
-        missing_buffers = set(buffer_list) - set(available_buffers)
-        if missing_buffers:
-            print(f"[Warning] Missing buffers when loading entropy_model: {missing_buffers}")
-
-        # 仅更新存在的 buffer
+    def load_state_dict(self, state_dict, strict = True):
         update_registered_buffers(
             self.gaussian_conditional,
-            prefix,
-            available_buffers,
+            "gaussian_conditional",
+            ["_quantized_cdf", "_offset", "_cdf_length", "scale_table"],
             state_dict,
         )
-
-        # 再加载权重参数
-        super().load_state_dict(state_dict, strict=False)
-
+        update_registered_buffers(
+            self.entropy_bottleneck,
+            "entropy_bottleneck",
+            ["_quantized_cdf", "_offset", "_cdf_length"],
+            state_dict,
+        )  
+        super().load_state_dict(state_dict)
+    
     def update(self, scale_table=None, force=False):
+        """_summary_
+        #! 注意: 当模型训练完，在评估之前，需要执行一下这个update函数来更新熵模型中的CDF函数
+        原因: 因为在模型评估的时候，会使用 rv = self.entropy_coder.encode_with_indexes 来进行真正的压缩；
+        在encode_with_indexes函数中，会使用self._quantized_cdf 来作为量化后隐变量的概率分布函数
+        实际上，我们在训练的时候，都是直接使用 非量化隐变量y的累计分布函数CDF 去计算 量化隐变量hat_y 的概率分布CDF； 然后得到量化后隐变量的概率值;
+        在这个过程中，我们并不需要使用self._quantized_cdf
+        但是我们在模型评估/测试的时候，却要使用self._quantized_cdf来进行真实的压缩，因此我们需要在测试/评估之前，将self._quantized_cdf更新到最新的正确值。
+        """
         if scale_table is None:
             scale_table = get_scale_table()
         updated = self.gaussian_conditional.update_scale_table(scale_table, force=force)
-        updated |= super().update(force=force)
+        updated |= super().update(force=force)  #! 需要调用父类CompressionModel的update函数来更新他的entropy_bottle_neck
         return updated
 
