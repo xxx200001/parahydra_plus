@@ -3,7 +3,7 @@
 BiWKV4 预编译模块安装脚本
 
 功能：
-1. 编译并安装 BiWKV4 CUDA 扩展到 conda 环境
+1. 编译并安装 BiWKV4 CUDA 扩展到当前激活的 conda 环境
 2. 配置环境变量
 3. 修改代码使用预编译模块
 
@@ -183,7 +183,7 @@ export LD_LIBRARY_PATH=$CONDA_PREFIX/lib/python3.11/site-packages/torch/lib:$LD_
         return False
 
 
-def verify_installation():
+def verify_installation(conda_env_name):
     """验证模块安装"""
     print_step(5, "验证 BiWKV4 模块")
 
@@ -198,7 +198,7 @@ def verify_installation():
         print_error("模块导入失败")
         print_warning("请确保已重新激活 conda 环境:")
         print("  conda deactivate")
-        print("  conda activate parahydra")
+        print(f"  conda activate {conda_env_name}")
         return False
 
 
@@ -283,37 +283,39 @@ def main():
     )
 
     parser.add_argument(
-        '-p', '--project-dir',
+        '-p', '--project_dir',
         type=str,
         default='/home/zhanght2504/zhanght2504_didi2/runspace_xj/parahydra_plus-main3',
         help='项目根目录路径 (默认: parahydra_plus-main3)'
     )
 
     parser.add_argument(
-        '--conda-env',
-        type=str,
-        default='/data9/data/zhanght2504/anaconda3/envs/parahydra',
-        help='Conda 环境路径 (默认: parahydra)'
-    )
-
-    parser.add_argument(
-        '--skip-install',
+        '--skip_install',
         action='store_true',
         help='跳过编译安装步骤（仅修改代码）'
     )
 
     args = parser.parse_args()
 
+    # 获取当前激活的 Conda 环境
+    conda_prefix = os.environ.get('CONDA_PREFIX')
+    conda_env_name = os.environ.get('CONDA_DEFAULT_ENV', '未知环境')
+
+    if not conda_prefix:
+        print_error("未检测到激活的 Conda 环境 (未找到 CONDA_PREFIX 环境变量)。")
+        print("请先激活您的 Conda 环境，例如: conda activate your_env")
+        sys.exit(1)
+
     # 转换为 Path 对象
     project_dir = Path(args.project_dir).expanduser().resolve()
     models_dir = project_dir / "parahydra_plus" / "models"
-    conda_env_path = Path(args.conda_env).expanduser().resolve()
+    conda_env_path = Path(conda_prefix).resolve()
 
     print(f"\n{Colors.BOLD}BiWKV4 预编译模块安装脚本{Colors.RESET}")
     print(f"{Colors.BOLD}{'='*60}{Colors.RESET}\n")
     print(f"项目目录: {project_dir}")
     print(f"Models 目录: {models_dir}")
-    print(f"Conda 环境: {conda_env_path}")
+    print(f"Conda 环境: {conda_env_path} (环境名: {conda_env_name})")
     print()
 
     # 检查目录是否存在
@@ -340,7 +342,7 @@ def main():
             print_warning("环境变量配置失败，但可以手动配置")
 
         # 步骤 5: 验证安装
-        if not verify_installation():
+        if not verify_installation(conda_env_name):
             print_warning("验证失败，请重新激活环境后再试")
 
     # 步骤 6: 修改 BiWKV.py
@@ -359,7 +361,7 @@ def main():
         print(f"{Colors.YELLOW}重要提示:{Colors.RESET}")
         print("1. 请重新激活 conda 环境以加载环境变量:")
         print("   conda deactivate")
-        print("   conda activate parahydra")
+        print(f"   conda activate {conda_env_name}")
         print()
 
     print("如需恢复原文件，执行:")
