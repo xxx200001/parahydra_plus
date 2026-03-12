@@ -369,7 +369,7 @@ class Multi_Resolution_LocalContext(nn.Module):
             self.W = W
             if mask is not None:
                 # 若外部传入统一mask，暂且都赋相同的值（实际多尺度可能需要不同的预定义mask）
-                self.attn_mask = [mask.to(device) for _ in range(self.num_scales)]
+                self.attn_mask = [mask[i].to(device) for i in range(self.num_scales)]
                 return True
                 
             ckbd = torch.zeros((1, 2, H, W), requires_grad=False) 
