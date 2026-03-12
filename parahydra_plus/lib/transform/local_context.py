@@ -266,3 +266,219 @@ class LocalContext(nn.Module):
         x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
         #将x的维度调整为(B, C * 2, H, W)
         return x
+
+
+class Multi_Resolution_LocalContext(nn.Module):
+    """_summary_
+    LocalContext类基于多窗口的棋盘注意力机制（Multi-Window-based Checkerboard Attention），
+    实现了多尺度局部空间上下文的捕捉与自适应融合。
+    """
+    def __init__(self,
+                 dim=32,
+                 window_size=[3, 5, 7], # 修改为支持列表
+                 mlp_ratio=2.,
+                 num_heads=2,
+                 qkv_bias=True,
+                 qk_scale=None
+                ) -> None:
+        """_summary_
+        1. __init__ 方法的整体功能
+        __init__ 方法是多尺度局部上下文模块的构造函数。相比于单尺度，这里使用ModuleList支持多个窗口大小。
+        self.window_sizes：局部窗口大小的列表（e.g., [3, 5, 7]）
+        self.num_scales：尺度的数量
+        
+        【共享层】：
+        self.qkv_proj： 共享的线性变换层，将输入映射为Q，K，V
+        self.proj： 特征融合后的线性变换层
+        self.mlp： 特征融合后的MLP层
+        self.norm1, self.norm2： LayerNorm层
+        
+        【多尺度独立层】（针对每个window_size分别实例化）：
+        self.unfold_layers： 多个Unfold层，按不同窗口大小划分特征
+        self.relative_position_tables： 多个相对位置编码表
+        self.fusion_layers： 多个卷积层，将局部窗口的特征融合为各自的上下文特征 lc_i
+        self.weight_nns： 用于预测各自尺度权重 \alpha_i 的神经网络，这里采用简单的线性层映射为1维标量
+        """
+        super().__init__()
+        self.H = -1
+        self.W = -1
+        self.dim = dim
+        self.window_sizes = window_size if isinstance(window_size, (list, tuple)) else [window_size]
+        self.num_scales = len(self.window_sizes)
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = qk_scale or self.head_dim ** -0.5
+        
+        # 共享的 QKV 投影和基础归一化
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv_proj = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        
+        # 多尺度独立层初始化
+        self.unfold_layers = nn.ModuleList()
+        self.relative_position_tables = nn.ParameterList()
+        self.fusion_layers = nn.ModuleList()
+        self.weight_nns = nn.ModuleList()  # 用于计算 \alpha_i 的网络 NN(lc_i)
+        
+        for i, ws in enumerate(self.window_sizes):
+            # Unfold层
+            self.unfold_layers.append(
+                nn.Unfold(kernel_size=ws, stride=1, padding=(ws - 1) // 2)
+            )
+            # 相对位置偏置表
+            table = nn.Parameter(torch.zeros((2 * ws - 1) * (2 * ws - 1), num_heads))
+            # 假设 trunc_normal_ 在外部定义
+            # trunc_normal_(table, std=0.02) 
+            self.relative_position_tables.append(table)
+            
+            # 注册相对位置索引 buffer，名称加后缀区分
+            # 假设 build_position_index 在外部定义
+            self.register_buffer(f"relative_position_index_{i}", build_position_index((ws, ws)))
+            
+            # 特征融合卷积层
+            self.fusion_layers.append(
+                nn.Conv2d(dim, dim * 2, kernel_size=ws)
+            )
+            
+            # 权重预测网络 \alpha_i = NN(lc_i) 
+            # 将每个尺度的输出 (C*2) 映射到一个标量 (1) 用于后续Softmax
+            self.weight_nns.append(
+                nn.Sequential(
+                    nn.Linear(dim * 2, dim),
+                    nn.GELU(),
+                    nn.Linear(dim, 1)
+                )
+            )
+            
+        self.attn_mask = [None] * self.num_scales # 存储多个尺度的mask
+        
+        self.softmax = nn.Softmax(dim=-1)
+        
+        # 融合后的统一处理层（复用你的代码部分）
+        self.norm2 = nn.LayerNorm(dim * 2)
+        self.proj = nn.Linear(dim * 2, dim * 2)
+        # 假设 MLP 在外部定义
+        self.mlp = MLP(in_dim=dim * 2, hidden_dim=int(dim * 2 * mlp_ratio), out_dim=dim * 2)
+
+    def update_resolution(self, H, W, device, mask=None):
+        """_summary_
+        update_resolution方法用于根据输入特征更新多尺度的掩码 (attn_mask)
+        """
+        updated = False
+        if self.H != H or self.W != W:
+            self.H = H
+            self.W = W
+            if mask is not None:
+                # 若外部传入统一mask，暂且都赋相同的值（实际多尺度可能需要不同的预定义mask）
+                self.attn_mask = [mask[i].to(device) for i in range(self.num_scales)]
+                return True
+                
+            ckbd = torch.zeros((1, 2, H, W), requires_grad=False) 
+            ckbd[:, :, 0::2, 1::2] = 1 
+            ckbd[:, :, 1::2, 0::2] = 1 
+            
+            # 为每个 window_size 分别计算 mask
+            for i, ws in enumerate(self.window_sizes):
+                qk_windows = self.unfold_layers[i](ckbd).permute(0, 2, 1).contiguous()
+                qk_windows = qk_windows.view(1, H * W, 2, 1, ws, ws).permute(2, 0, 1, 3, 4, 5).contiguous()
+                
+                q_windows, k_windows = qk_windows[0], qk_windows[1]
+                q = q_windows.reshape(1, H * W, 1, ws * ws).permute(0, 1, 3, 2).contiguous()
+                k = k_windows.reshape(1, H * W, 1, ws * ws).permute(0, 1, 3, 2).contiguous()
+                
+                attn_mask = (q @ k.transpose(-2, -1).contiguous())
+                attn_mask = attn_mask.masked_fill(attn_mask == 0., float(-100.0)).masked_fill(attn_mask == 1, float(0.0))
+                self.attn_mask[i] = attn_mask[0].to(device).detach()
+            
+            updated = True
+        return updated
+
+    def forward(self, x):
+        B, C, H, W = x.shape
+        L = H * W 
+        self.update_resolution(H, W, x.device)
+        
+        # [B, L, C]
+        x_reshaped = x.reshape(B, C, L).permute(0, 2, 1).contiguous()
+        x_normed = self.norm1(x_reshaped)
+
+        # 1. 共享的 QKV 映射
+        # [3, B, C, H, W]
+        qkv = self.qkv_proj(x_normed).reshape(B, H, W, 3, C).permute(3, 0, 4, 1, 2).contiguous()
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        
+        # 将q, k, v在通道维拼接, 形状: (B, 3 * C, H, W)，为 unfold 做准备
+        qkv_cat = torch.cat([q, k, v], dim=1)
+        
+        # 用于存储多尺度的局部上下文特征 lc_i
+        lc_list = []
+
+        # 2. 分别通过不同尺度的 Window 计算注意力并生成 lc_i
+        for i, ws in enumerate(self.window_sizes):
+            # 当前尺度的 unfold
+            qkv_windows = self.unfold_layers[i](qkv_cat).permute(0, 2, 1).contiguous()
+            qkv_windows = qkv_windows.view(B, L, 3, C, ws, ws).permute(2, 0, 1, 3, 4, 5).contiguous()
+            
+            q_windows, k_windows, v_windows = qkv_windows[0], qkv_windows[1], qkv_windows[2]
+
+            # 拆分多头
+            q_w = q_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
+            k_w = k_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
+            v_w = v_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
+
+            q_w = q_w * self.scale 
+            attn = (q_w @ k_w.transpose(-2, -1).contiguous())
+
+            # 提取相对位置偏置
+            rel_idx = getattr(self, f"relative_position_index_{i}")
+            rel_bias = self.relative_position_tables[i][rel_idx.view(-1)].view(
+                ws * ws, ws * ws, -1
+            ).contiguous()
+            rel_bias = rel_bias.permute(2, 0, 1).contiguous()
+
+            # 加上偏置和掩码
+            attn = attn + rel_bias.unsqueeze(0).unsqueeze(1).contiguous()
+            attn = attn + self.attn_mask[i].unsqueeze(0).unsqueeze(2).contiguous()
+            attn = self.softmax(attn)
+            
+            # 注意力与V相乘
+            out_w = (attn @ v_w).reshape(B, L, self.num_heads, ws, ws, self.head_dim).permute(0, 1, 3, 4, 2, 5).contiguous()
+            out_w = out_w.reshape(B * L, ws, ws, C).permute(0, 3, 1, 2).contiguous()
+            
+            # 通过独立卷积层进行特征融合
+            # 维度为(B * L, C * 2, 1, 1) -> (B, L, C * 2)
+            lc_i = self.fusion_layers[i](out_w).reshape(B, L, C * 2)
+            lc_list.append(lc_i)
+
+        # 3. 计算自适应融合权重 (alpha_i) 并融合
+        weights = []
+        for i in range(self.num_scales):
+            # NN(lc_i) 输出维度 (B, L, 1)
+            w = self.weight_nns[i](lc_list[i])
+            weights.append(w)
+            
+        # 将所有尺度的权重拼接 (B, L, num_scales)
+        weights_cat = torch.cat(weights, dim=-1)
+        # 对尺度维度(dim=-1)做softmax，保证 \alpha_1 + \alpha_2 + \alpha_3 = 1
+        alpha = torch.softmax(weights_cat, dim=-1) 
+        
+        # 自适应融合 lc = \alpha_1*lc_1 + \alpha_2*lc_2 + \alpha_3*lc_3
+        lc_fused = 0
+        for i in range(self.num_scales):
+            # alpha[..., i:i+1] 取出维度 (B, L, 1) 的权重，利用广播机制与 (B, L, C * 2) 的 lc_i 相乘
+            lc_fused += alpha[..., i:i+1] * lc_list[i]
+            
+        x = lc_fused
+
+        # 4. 复用你指定的尾部代码
+        # 将x通过线性变换层映射为输出特征，输入通道数为C * 2，输出通道数为C * 2
+        # x的维度为(B, L, C * 2)
+        x = self.proj(x)
+        
+        # 对x进行LayerNorm归一化，通道数为C * 2，再通过MLP进行非线性变换，最后与x相加
+        # x的维度为(B, L, C * 2)
+        x = x + self.mlp(self.norm2(x)) # (确保你的代码环境里正确挂载了MLP)
+        
+        # 将x的维度调整为(B, C * 2, H, W)
+        x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+        
+        return x
