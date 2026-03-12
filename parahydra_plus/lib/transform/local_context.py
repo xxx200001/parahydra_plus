@@ -327,7 +327,7 @@ class Multi_Resolution_LocalContext(nn.Module):
             # 相对位置偏置表
             table = nn.Parameter(torch.zeros((2 * ws - 1) * (2 * ws - 1), num_heads))
             # 假设 trunc_normal_ 在外部定义
-            # trunc_normal_(table, std=0.02) 
+            trunc_normal_(table, std=0.02) 
             self.relative_position_tables.append(table)
             
             # 注册相对位置索引 buffer，名称加后缀区分
