@@ -332,7 +332,7 @@ class Multi_Resolution_LocalContext(nn.Module):
             
             # 注册相对位置索引 buffer，名称加后缀区分
             # 假设 build_position_index 在外部定义
-            # self.register_buffer(f"relative_position_index_{i}", build_position_index((ws, ws)))
+            self.register_buffer(f"relative_position_index_{i}", build_position_index((ws, ws)))
             
             # 特征融合卷积层
             self.fusion_layers.append(
