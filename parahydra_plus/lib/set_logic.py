@@ -113,7 +113,7 @@ def set_model(args):
     slice_sizes = getattr(args, 'slice_sizes', None)
     if args.model_name == "ParaHydra_plus":
         net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes,
-                             channel_context = args.channel_context)
+                             channel_context = args.channel_context, local_context = args.local_context)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC_checkboard":
