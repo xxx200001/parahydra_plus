@@ -17,7 +17,7 @@ from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperpr
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
 from parahydra_plus.lib.transform.synthesis import Para_SynthesisTransform
 from parahydra_plus.models.MLIC_our import MLIC_our
-from parahydra_plus.models.BiWKV import load_biwkv4
+import biwkv4  
 
 class ParaHydra_plus(nn.Module):
     def __init__(self, N = 192, M = 192, num_camera = 2, entropy_model = 'AR', skff_type = "identity", slice_sizes = None,**kwargs):
@@ -26,7 +26,6 @@ class ParaHydra_plus(nn.Module):
         self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
         self.N = N
-        # load_biwkv4()
         self.decoder = Para_SynthesisTransform(N=N, M=M, num_camera = num_camera, skff_type=skff_type)
 
         if(entropy_model == 'AR'):
