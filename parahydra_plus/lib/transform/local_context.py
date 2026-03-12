@@ -349,7 +349,7 @@ class Multi_Resolution_LocalContext(nn.Module):
                 )
             )
             
-        self.attn_masks = [None] * self.num_scales # 存储多个尺度的mask
+        self.attn_mask = [None] * self.num_scales # 存储多个尺度的mask
         
         self.softmax = nn.Softmax(dim=-1)
         
@@ -369,7 +369,7 @@ class Multi_Resolution_LocalContext(nn.Module):
             self.W = W
             if mask is not None:
                 # 若外部传入统一mask，暂且都赋相同的值（实际多尺度可能需要不同的预定义mask）
-                self.attn_masks = [mask.to(device) for _ in range(self.num_scales)]
+                self.attn_mask = [mask.to(device) for _ in range(self.num_scales)]
                 return True
                 
             ckbd = torch.zeros((1, 2, H, W), requires_grad=False) 
@@ -387,7 +387,7 @@ class Multi_Resolution_LocalContext(nn.Module):
                 
                 attn_mask = (q @ k.transpose(-2, -1).contiguous())
                 attn_mask = attn_mask.masked_fill(attn_mask == 0., float(-100.0)).masked_fill(attn_mask == 1, float(0.0))
-                self.attn_masks[i] = attn_mask[0].to(device).detach()
+                self.attn_mask[i] = attn_mask[0].to(device).detach()
             
             updated = True
         return updated
@@ -437,7 +437,7 @@ class Multi_Resolution_LocalContext(nn.Module):
 
             # 加上偏置和掩码
             attn = attn + rel_bias.unsqueeze(0).unsqueeze(1).contiguous()
-            attn = attn + self.attn_masks[i].unsqueeze(0).unsqueeze(2).contiguous()
+            attn = attn + self.attn_mask[i].unsqueeze(0).unsqueeze(2).contiguous()
             attn = self.softmax(attn)
             
             # 注意力与V相乘
