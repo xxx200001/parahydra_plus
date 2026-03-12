@@ -11,7 +11,7 @@ import time
 from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.transform.analysis import HyperAnalysis
 from parahydra_plus.lib.transform.synthesis import HyperSynthesis
-from parahydra_plus.lib.transform.local_context import LocalContext
+from parahydra_plus.lib.transform.local_context import LocalContext,Multi_Resolution_LocalContext
 from parahydra_plus.lib.transform.channel_context import ChannelContext,ChannelContext_BiWKV
 from parahydra_plus.lib.transform.entropy import EntropyParameters
 from parahydra_plus.lib.transform.quantization import LatentResidualPrediction
@@ -73,18 +73,28 @@ class MLIC_our(CompressionModel):
         # Gussian Conditional
         self.gaussian_conditional = GaussianConditional(None)
 
-        self.local_context = nn.ModuleList(
-            LocalContext(dim=slice_sizes[i])
-            for i in range(self.slice_num)
-        )
+        if kwargs and kwargs.get("local_context") == 'Multi_Resolution_LocalContext':
+            print(f'Using Multi_Resolution_LocalContext')
+            self.local_context = nn.ModuleList(
+                Multi_Resolution_LocalContext(dim=slice_sizes[i])
+                for i in range(self.slice_num)
+            )        
+        else:
+            print(f'Using LocalContext')
+            self.local_context = nn.ModuleList(
+                LocalContext(dim=slice_sizes[i])
+                for i in range(self.slice_num)
+            )
 
         # self.channel_context = Parallax_ChannelContext(in_dim = self.slice_ch , out_dim=self.slice_ch)
         if kwargs and kwargs.get("channel_context") == 'ChannelContext_BiWKV':
+            print(f'Using ChannelContext_BiWKV')
             self.channel_context = nn.ModuleList(
                 ChannelContext_BiWKV(in_channel=sum(slice_sizes[:i]), out_channel=slice_sizes[i]) if i else None
                 for i in range(self.slice_num)
             )
         else:
+            print(f'Using ChannelContext')
             self.channel_context = nn.ModuleList(
                 ChannelContext(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
                 for i in range(self.slice_num)

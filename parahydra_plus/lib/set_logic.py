@@ -327,6 +327,13 @@ def parse_args(argv):
         help="The name of channel_context_name in entropy model"
     )
     parser.add_argument(
+        "--local_context", type=str,
+         default='channel_context',
+        #default='Parallax_ChannelContext_new',
+        #
+        help="The name of channel_context_name in entropy model"
+    )
+    parser.add_argument(
         "--user_name", type=str,
         # default='zht',
         default='LEE',
