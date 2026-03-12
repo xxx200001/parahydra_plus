@@ -26,7 +26,7 @@ class ParaHydra_plus(nn.Module):
         self.encoder = AnalysisTransform(N=N,M=M)
         self.M = M
         self.N = N
-        load_biwkv4()
+        # load_biwkv4()
         self.decoder = Para_SynthesisTransform(N=N, M=M, num_camera = num_camera, skff_type=skff_type)
 
         if(entropy_model == 'AR'):
