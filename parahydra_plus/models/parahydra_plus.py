@@ -113,22 +113,26 @@ class ParaHydra_plus(nn.Module):
         #self.entropy_model.update_resolutions(x.size(2) // 16, x.size(3) // 16)
         y = self.encoder(x) #* 使用编码器对输入图像 x 进行编码，得到隐特征y
         #* y 的维度为 （num_camera*B, M, H/16, W/16）
-        y_strings, z_strings, z_hat = self.entropy_model.compress(y)
+        entropy_out = self.entropy_model.compress(y)
+        y_strings = entropy_out["strings"][0]
+        z_strings = entropy_out["strings"][1]
+        z_hat_shape = entropy_out["shape"]
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         end_time = time.time()
 
         cost_time = end_time - start_time   #* 计算编码所花费的总时间，以s为单位
-        
-        return {"strings": [y_strings, z_strings], "shape": z_hat.size()[-2:], "cost_time": cost_time} 
+
+        return {"strings": [y_strings, z_strings], "shape": z_hat_shape, "cost_time": cost_time}
     
     def decompress(self, out_dict):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        start_time = time.time()        
-        y_hat = self.entropy_model.decompress(out_dict["strings"], out_dict["shape"])
+        start_time = time.time()
+        entropy_out = self.entropy_model.decompress(out_dict)
+        y_hat = torch.cat(entropy_out["x_hat_list"], dim=0)  # 拼接回 (num_camera, M, H/16, W/16)
         x_hat = self.decoder(y_hat)
-        x_hat_list = x_hat.chunk(self.num_camera, 0) 
+        x_hat_list = x_hat.chunk(self.num_camera, 0)
         #* x_hat_list 是一个长度为num_camera的列表，列表中每一个元素为(B,C,H,W)的重建图像x_hat
         if torch.cuda.is_available():
             torch.cuda.synchronize()

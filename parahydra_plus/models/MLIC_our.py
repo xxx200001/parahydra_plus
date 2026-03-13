@@ -301,8 +301,8 @@ class MLIC_our(CompressionModel):
             torch.cuda.synchronize()
         start_time = time.time()
 
-        # x 是列表，需要拼接成 batch
-        x_batch = torch.cat(x, dim=0)  # (num_camera, C, H, W)
+        # x 已经是拼接好的 tensor，不需要再 cat
+        x_batch = x if isinstance(x, torch.Tensor) else torch.cat(x, dim=0)  # (num_camera, C, H, W)
 
         self.update_resolutions(x_batch.size(2), x_batch.size(3))
         # y = self.g_a(x_batch)
