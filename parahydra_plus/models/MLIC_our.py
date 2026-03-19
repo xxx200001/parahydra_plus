@@ -295,35 +295,38 @@ class MLIC_our(CompressionModel):
 
     def compress(self, x):
         """_summary_
-        x的维度为（num_camera*B, M, H/16, W/16）; 其中H 表示原始输入图像的高度，W 表示 原始输入图像的宽度
+        x 是一个长度为num_camera的列表，列表中每一个元素为(B,C,H,W)的输入图像； B=1
         """
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         start_time = time.time()
-        self.update_resolutions(x.size(2) , x.size(3) )
-        # y = self.g_a(x)
-        y = x 
-        #y的维度为（num_camera*B, M, H/16, W/16）
+
+        # x 已经是拼接好的 tensor，不需要再 cat
+        x_batch = x if isinstance(x, torch.Tensor) else torch.cat(x, dim=0)  # (num_camera, C, H, W)
+
+        self.update_resolutions(x_batch.size(2), x_batch.size(3))
+        # y = self.g_a(x_batch)
+        y = x_batch
+        #y的维度为（num_camera, M, H/16, W/16）
         z = self.h_a(y)
-        #z的维度为（num_camera*B, N, H/64, W/64）
+        #z的维度为（num_camera, N, H/64, W/64）
         z_strings = self.entropy_bottleneck.compress(z)
-        #print(f'len(z_strings) is {len(z_strings)}')
-        
-        #* z_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
-        z_hat = self.entropy_bottleneck.decompress(z_strings, z.size()[-2:])    #* z_hat 维度为 (num_camera*B, N, H/64, W/64) ; 表示 解压缩得到的量化z
-        hyper_params = self.h_s(z_hat)  #hyper_params的维度为（num_camera*B, M*2, H/16, W/16）
+
+        #* z_strings 是一个长度为num_camera 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
+        z_hat = self.entropy_bottleneck.decompress(z_strings, z.size()[-2:])    #* z_hat 维度为 (num_camera, N, H/64, W/64) ; 表示 解压缩得到的量化z
+        hyper_params = self.h_s(z_hat)  #hyper_params的维度为（num_camera, M*2, H/16, W/16）
         y_strings=[]
         for i in range(y.size(0)):
-            y_string = self._compress_one(y[i:i+1], hyper_params[i:i+1])    #* y[i:i+1]的维度为: (1, M, H/16, W/16); hyper_params[i:i+1]的维度为: (1, M, H/16, W/16)
+            y_string = self._compress_one(y[i:i+1], hyper_params[i:i+1])    #* y[i:i+1]的维度为: (1, M, H/16, W/16); hyper_params[i:i+1]的维度为: (1, M*2, H/16, W/16)
             y_strings.append(y_string)
-        
-        #* y_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
+
+        #* y_strings 是一个长度为num_camera 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         end_time = time.time()
 
         cost_time = end_time - start_time
-        return y_strings, z_strings, z_hat
+        return {"strings": [y_strings, z_strings], "shape": z_hat.size()[-2:], "cost_time": cost_time}
         
         
     def _compress_one(self, y, hyper_params):    
@@ -443,26 +446,35 @@ class MLIC_our(CompressionModel):
         y_string = encoder.flush()
         return y_string
     
-    def decompress(self, strings, shape):
+    def decompress(self, out_dict):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         start_time = time.time()
+
+        strings = out_dict["strings"]
+        shape = out_dict["shape"]
+
         y_hat = []
-        z_strings = strings[1]  #* #* z_strings 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
+        z_strings = strings[1]  #* z_strings 是一个长度为num_camera 的列表, 列表中的每一个元素都代表z[i]压缩得到的码流字符串
         z_hat = self.entropy_bottleneck.decompress(z_strings, shape)
         self.update_resolutions(z_hat.size(2) * 4, z_hat.size(3) * 4)
         hyper_params = self.h_s(z_hat)
-        #* y_strings = strings[0], 是一个长度为num_camera*B 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
+        #* y_strings = strings[0], 是一个长度为num_camera 的列表, 列表中的每一个元素都代表y[i]压缩得到的码流字符串
         for i, y_string in enumerate(strings[0]):
             y = self._decompress_one(y_string, hyper_params[i:i+1])
             y_hat.append(y)
-        y_hat = torch.cat(y_hat, dim=0)
+        y_hat = torch.cat(y_hat, dim=0)  # (num_camera, M, H/16, W/16)
+
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         end_time = time.time()
 
         cost_time = end_time - start_time
-        return y_hat
+
+        # 将 y_hat 拆分为列表
+        x_hat_list = [y_hat[i:i+1] for i in range(y_hat.size(0))]
+
+        return {"x_hat_list": x_hat_list, "cost_time": cost_time}
     
     def _decompress_one(self,strings,hyper_params):
         hyper_scales, hyper_means = hyper_params.chunk(2, 1)
@@ -505,8 +517,8 @@ class MLIC_our(CompressionModel):
 
             else:
                 # Anchor
-                channel_ctx = self.channel_context(torch.cat(y_hat_slices, dim=1))
-                params_anchor = self.entropy_parameters_anchor[1](torch.cat([ channel_ctx, hyper_params], dim=1))
+                channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
+                params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
                 scales_anchor = ckbd_anchor(scales_anchor)
@@ -517,11 +529,9 @@ class MLIC_our(CompressionModel):
                 lrp_anchor = self.lrp_anchor[idx](torch.cat(([hyper_means] + y_hat_slices + [slice_anchor]), dim=1))
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
-                # Non-anchor
-                global_ctx = self.global_context(channel_ctx, slice_anchor)
                 # local_ctx: [B,2 * C, H, W]
                 local_ctx = self.local_context[idx](slice_anchor)
-                params_nonanchor = self.entropy_parameters_nonanchor[1](torch.cat([global_ctx, local_ctx, channel_ctx, hyper_params], dim=1))
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)

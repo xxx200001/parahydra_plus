@@ -151,8 +151,8 @@ class ChannelContext_BiWKV(nn.Module):
         ).flatten()  # (T,)
 
         # 传入 (B, C, T)：kernel 把 C 当序列做双向递推，T 当特征维
-        # 除以 T 归一化衰减/增益幅度
-        x = RUN_BiWKV4(decay_w / T, boost_u / T, k, v)  # 输出 (B, C, T)
+        # 除以 C 归一化衰减/增益幅度
+        x = RUN_BiWKV4(decay_w / C, boost_u / C, k, v)  # 输出 (B, C, T)
 
         x = sr * x  # 门控调制
         x = rearrange(x, "b c (h w) -> b c h w", h=H, w=W)

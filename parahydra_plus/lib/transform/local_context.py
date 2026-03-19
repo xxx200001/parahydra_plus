@@ -393,92 +393,125 @@ class Multi_Resolution_LocalContext(nn.Module):
         return updated
 
     def forward(self, x):
+        """
+        多尺度局部上下文前向传播。
+
+        整体流程：
+          1. 共享 QKV 映射：对输入 x 做一次 QKV 投影，所有尺度共用同一组 Q/K/V
+          2. 多尺度窗口注意力：对每个窗口尺度 ws_i，分别做带棋盘掩码 + 相对位置偏置的窗口注意力，
+             再经过独立卷积融合层，得到该尺度的局部上下文特征 lc_i，形状 (B, L, C*2)
+          3. 自适应权重融合：用各自的 weight_nn 预测标量权重 alpha_i，
+             经 softmax 归一化后加权求和：lc_fused = sum(alpha_i * lc_i)
+          4. 尾部处理：proj -> norm2 + MLP 残差 -> reshape 回 (B, C*2, H, W)
+
+        输入:
+            x: (B, C, H, W)  当前切片的锚点特征
+        输出:
+            x: (B, C*2, H, W)  多尺度局部上下文特征（通道数翻倍，供后续熵参数估计使用）
+        """
         B, C, H, W = x.shape
-        L = H * W 
-        self.update_resolution(H, W, x.device)
-        
-        # [B, L, C]
-        x_reshaped = x.reshape(B, C, L).permute(0, 2, 1).contiguous()
-        x_normed = self.norm1(x_reshaped)
+        L = H * W  # 空间位置总数，等于特征图像素数
+        self.update_resolution(H, W, x.device)  # 若分辨率变化则重新生成各尺度棋盘掩码
 
-        # 1. 共享的 QKV 映射
-        # [3, B, C, H, W]
+        # ── Step 1: 共享 QKV 映射 ──────────────────────────────────────────────
+        # (B, C, H, W) -> (B, L, C)，转为序列形式后做 LayerNorm
+        x_reshaped = x.reshape(B, C, L).permute(0, 2, 1).contiguous()  # (B, L, C)
+        x_normed = self.norm1(x_reshaped)                               # (B, L, C)
+
+        # 线性投影得到 Q/K/V，输出通道 3*C，再 reshape 拆分
+        # (B, L, C) -> (B, L, 3*C) -> (B, H, W, 3, C) -> (3, B, C, H, W)
         qkv = self.qkv_proj(x_normed).reshape(B, H, W, 3, C).permute(3, 0, 4, 1, 2).contiguous()
-        q, k, v = qkv[0], qkv[1], qkv[2]
-        
-        # 将q, k, v在通道维拼接, 形状: (B, 3 * C, H, W)，为 unfold 做准备
-        qkv_cat = torch.cat([q, k, v], dim=1)
-        
-        # 用于存储多尺度的局部上下文特征 lc_i
-        lc_list = []
+        q, k, v = qkv[0], qkv[1], qkv[2]  # 各自 (B, C, H, W)
 
-        # 2. 分别通过不同尺度的 Window 计算注意力并生成 lc_i
+        # 将 Q/K/V 在通道维拼接为 (B, 3*C, H, W)，方便后续统一 unfold
+        qkv_cat = torch.cat([q, k, v], dim=1)  # (B, 3*C, H, W)
+
+        # ── Step 2: 多尺度窗口注意力 ──────────────────────────────────────────
+        lc_list = []  # 存储每个尺度的局部上下文特征 lc_i
+
         for i, ws in enumerate(self.window_sizes):
-            # 当前尺度的 unfold
+            # 2a. Unfold：将 (B, 3*C, H, W) 按窗口 ws×ws 展开
+            #     unfold 输出: (B, 3*C*ws*ws, L) -> permute -> (B, L, 3*C*ws*ws)
             qkv_windows = self.unfold_layers[i](qkv_cat).permute(0, 2, 1).contiguous()
+            #     reshape 拆分 Q/K/V: (B, L, 3, C, ws, ws) -> (3, B, L, C, ws, ws)
             qkv_windows = qkv_windows.view(B, L, 3, C, ws, ws).permute(2, 0, 1, 3, 4, 5).contiguous()
-            
             q_windows, k_windows, v_windows = qkv_windows[0], qkv_windows[1], qkv_windows[2]
+            # 各自形状: (B, L, C, ws, ws)
 
-            # 拆分多头
+            # 2b. 拆分多头：将通道维 C 按 num_heads 分组
+            #     (B, L, C, ws, ws) -> reshape(B, L, head_dim, num_heads, ws*ws)
+            #                       -> permute -> (B, L, num_heads, ws*ws, head_dim)
             q_w = q_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
             k_w = k_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
             v_w = v_windows.reshape(B, L, self.head_dim, self.num_heads, ws * ws).permute(0, 1, 3, 4, 2).contiguous()
+            # 各自形状: (B, L, num_heads, ws*ws, head_dim)
 
-            q_w = q_w * self.scale 
+            # 2c. 计算注意力分数 attn = (Q * scale) @ K^T
+            #     形状: (B, L, num_heads, ws*ws, ws*ws)
+            q_w = q_w * self.scale
             attn = (q_w @ k_w.transpose(-2, -1).contiguous())
 
-            # 提取相对位置偏置
+            # 2d. 加入相对位置偏置（每个尺度独立的 relative_position_table）
+            #     rel_idx: (ws*ws, ws*ws)，存储窗口内任意两点的相对位置索引
+            #     rel_bias: (num_heads, ws*ws, ws*ws)
             rel_idx = getattr(self, f"relative_position_index_{i}")
             rel_bias = self.relative_position_tables[i][rel_idx.view(-1)].view(
                 ws * ws, ws * ws, -1
             ).contiguous()
-            rel_bias = rel_bias.permute(2, 0, 1).contiguous()
-
-            # 加上偏置和掩码
+            rel_bias = rel_bias.permute(2, 0, 1).contiguous()  # (num_heads, ws*ws, ws*ws)
+            # unsqueeze(0).unsqueeze(1) -> (1, 1, num_heads, ws*ws, ws*ws)，广播到 attn
             attn = attn + rel_bias.unsqueeze(0).unsqueeze(1).contiguous()
-            attn = attn + self.attn_mask[i].unsqueeze(0).unsqueeze(2).contiguous()
-            attn = self.softmax(attn)
-            
-            # 注意力与V相乘
-            out_w = (attn @ v_w).reshape(B, L, self.num_heads, ws, ws, self.head_dim).permute(0, 1, 3, 4, 2, 5).contiguous()
-            out_w = out_w.reshape(B * L, ws, ws, C).permute(0, 3, 1, 2).contiguous()
-            
-            # 通过独立卷积层进行特征融合
-            # 维度为(B * L, C * 2, 1, 1) -> (B, L, C * 2)
-            lc_i = self.fusion_layers[i](out_w).reshape(B, L, C * 2)
-            lc_list.append(lc_i)
 
-        # 3. 计算自适应融合权重 (alpha_i) 并融合
+            # 2e. 加入棋盘掩码（屏蔽锚点与非锚点之间的注意力）
+            #     attn_mask[i]: (L, ws*ws, ws*ws)，0 表示允许，-100 表示屏蔽
+            #     unsqueeze(0).unsqueeze(2) -> (1, L, 1, ws*ws, ws*ws)，广播到 attn
+            attn = attn + self.attn_mask[i].unsqueeze(0).unsqueeze(2).contiguous()
+            attn = self.softmax(attn)  # 对最后一维 softmax，得到注意力权重
+
+            # 2f. 注意力加权聚合 V
+            #     attn: (B, L, num_heads, ws*ws, ws*ws)
+            #     v_w:  (B, L, num_heads, ws*ws, head_dim)
+            #     out_w = attn @ v_w: (B, L, num_heads, ws*ws, head_dim)
+            #     -> reshape -> (B, L, num_heads, ws, ws, head_dim)
+            #     -> permute -> (B, L, ws, ws, num_heads, head_dim)
+            #     -> reshape -> (B*L, ws, ws, C) -> permute -> (B*L, C, ws, ws)
+            out_w = (attn @ v_w).reshape(B, L, self.num_heads, ws, ws, self.head_dim).permute(0, 1, 3, 4, 2, 5).contiguous()
+            out_w = out_w.reshape(B * L, ws, ws, C).permute(0, 3, 1, 2).contiguous()  # (B*L, C, ws, ws)
+
+            # 2g. 独立卷积融合层：kernel_size=ws，将 ws×ws 的局部窗口压缩为单点特征
+            #     (B*L, C, ws, ws) -> conv -> (B*L, C*2, 1, 1) -> reshape -> (B, L, C*2)
+            lc_i = self.fusion_layers[i](out_w).reshape(B, L, C * 2)
+            lc_list.append(lc_i)  # 保存第 i 个尺度的局部上下文特征
+
+        # ── Step 3: 自适应权重融合 ────────────────────────────────────────────
+        # 对每个尺度的 lc_i，用 weight_nn 预测一个标量权重 alpha_i
         weights = []
         for i in range(self.num_scales):
-            # NN(lc_i) 输出维度 (B, L, 1)
+            # weight_nn: Linear(C*2, C) -> GELU -> Linear(C, 1)
+            # 输入 lc_i: (B, L, C*2)，输出 w: (B, L, 1)
             w = self.weight_nns[i](lc_list[i])
             weights.append(w)
-            
-        # 将所有尺度的权重拼接 (B, L, num_scales)
+
+        # 拼接所有尺度的权重: (B, L, num_scales)
         weights_cat = torch.cat(weights, dim=-1)
-        # 对尺度维度(dim=-1)做softmax，保证 \alpha_1 + \alpha_2 + \alpha_3 = 1
-        alpha = torch.softmax(weights_cat, dim=-1) 
-        
-        # 自适应融合 lc = \alpha_1*lc_1 + \alpha_2*lc_2 + \alpha_3*lc_3
+        # softmax 归一化，保证 alpha_1 + alpha_2 + ... + alpha_n = 1
+        alpha = torch.softmax(weights_cat, dim=-1)  # (B, L, num_scales)
+
+        # 加权求和: lc_fused = sum_i(alpha_i * lc_i)
+        # alpha[..., i:i+1]: (B, L, 1)，广播乘以 lc_i: (B, L, C*2)
         lc_fused = 0
         for i in range(self.num_scales):
-            # alpha[..., i:i+1] 取出维度 (B, L, 1) 的权重，利用广播机制与 (B, L, C * 2) 的 lc_i 相乘
-            lc_fused += alpha[..., i:i+1] * lc_list[i]
-            
+            lc_fused = lc_fused + alpha[..., i:i+1] * lc_list[i]
+        # lc_fused 形状: (B, L, C*2)
+
         x = lc_fused
 
-        # 4. 复用你指定的尾部代码
-        # 将x通过线性变换层映射为输出特征，输入通道数为C * 2，输出通道数为C * 2
-        # x的维度为(B, L, C * 2)
+        # ── Step 4: 尾部处理 ──────────────────────────────────────────────────
+        # 线性投影: (B, L, C*2) -> (B, L, C*2)
         x = self.proj(x)
-        
-        # 对x进行LayerNorm归一化，通道数为C * 2，再通过MLP进行非线性变换，最后与x相加
-        # x的维度为(B, L, C * 2)
-        x = x + self.mlp(self.norm2(x)) # (确保你的代码环境里正确挂载了MLP)
-        
-        # 将x的维度调整为(B, C * 2, H, W)
+        # 残差 MLP: x = x + MLP(LayerNorm(x))，形状保持 (B, L, C*2)
+        x = x + self.mlp(self.norm2(x))
+        # 转回空间格式: (B, L, C*2) -> (B, C*2, H, W)
         x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
-        
+
         return x
