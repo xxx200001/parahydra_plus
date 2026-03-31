@@ -19,6 +19,20 @@ from parahydra_plus.lib.ckbd import ckbd_anchor,ckbd_nonanchor,ckbd_split,compre
 decompress_anchor,decompress_nonanchor,ckbd_merge
 
 
+def _log_predecessor_num(i: int) -> int:
+    """Log-tree channel-context schedule: slice i depends on slices 0 .. 2^floor(log2(i))-1.
+
+    i=0 → 0 predecessors (no context)
+    i=1 → 1  (ref: 0)
+    i=2,3 → 2  (ref: 0,1)
+    i=4..7 → 4  (ref: 0..3)
+    i=2^k .. 2^(k+1)-1 → 2^k predecessors
+    """
+    if i == 0:
+        return 0
+    return 1 << int(math.floor(math.log2(i)))
+
+
 class MLIC_our(CompressionModel):
     """_summary_
     MLIC类实现了一种熵模型
@@ -90,13 +104,13 @@ class MLIC_our(CompressionModel):
         if kwargs and kwargs.get("channel_context") == 'ChannelContext_BiWKV':
             print(f'Using ChannelContext_BiWKV')
             self.channel_context = nn.ModuleList(
-                ChannelContext_BiWKV(in_channel=sum(slice_sizes[:i]), out_channel=slice_sizes[i]) if i else None
+                ChannelContext_BiWKV(in_channel=sum(slice_sizes[:_log_predecessor_num(i)]), out_channel=slice_sizes[i]) if i else None
                 for i in range(self.slice_num)
             )
         else:
             print(f'Using ChannelContext')
             self.channel_context = nn.ModuleList(
-                ChannelContext(in_dim=sum(slice_sizes[:i]), out_dim=slice_sizes[i]) if i else None
+                ChannelContext(in_dim=sum(slice_sizes[:_log_predecessor_num(i)]), out_dim=slice_sizes[i]) if i else None
                 for i in range(self.slice_num)
             )
         self.entropy_parameters_anchor = nn.ModuleList(
@@ -219,7 +233,8 @@ class MLIC_our(CompressionModel):
 
             else:#对于除第一个切片外的其他切片进行处理
 
-                channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
+                _preds = list(range(_log_predecessor_num(idx)))
+                channel_ctx = self.channel_context[idx](torch.cat([y_hat_slices[j] for j in _preds], dim=1))
                 #将之前所有切片的重建值拼接后输入到通道上下文网络中，得到通道上下文
                 #* channel_ctx的维度为（num_camera*B, slice_ch*4, H/16, W/16）
                 #* hyper_params： （num_camera*B, 2* M, H/16, W/16）
@@ -401,8 +416,9 @@ class MLIC_our(CompressionModel):
 
             else:
                 # Anchor
-                #*torch.cat(y_hat_slices, dim=1) 得到的变量的维度为: （1, slice_ch*idx, H/16, W/16）
-                channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
+                #* log-tree predecessors: slice idx depends on slices 0 .. _log_predecessor_num(idx)-1
+                _preds = list(range(_log_predecessor_num(idx)))
+                channel_ctx = self.channel_context[idx](torch.cat([y_hat_slices[j] for j in _preds], dim=1))
                 params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
                 #* params_anchor的维度为(1, slice_ch*2, H/16, W/16)
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
@@ -517,7 +533,8 @@ class MLIC_our(CompressionModel):
 
             else:
                 # Anchor
-                channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
+                _preds = list(range(_log_predecessor_num(idx)))
+                channel_ctx = self.channel_context[idx](torch.cat([y_hat_slices[j] for j in _preds], dim=1))
                 params_anchor = self.entropy_parameters_anchor[idx](torch.cat([channel_ctx, hyper_params], dim=1))
                 scales_anchor, means_anchor = params_anchor.chunk(2, 1)
                 # split means and scales of anchor
