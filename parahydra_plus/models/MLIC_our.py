@@ -18,6 +18,26 @@ from parahydra_plus.lib.transform.quantization import LatentResidualPrediction
 from parahydra_plus.lib.ckbd import ckbd_anchor,ckbd_nonanchor,ckbd_split,compress_anchor,compress_nonanchor,\
 decompress_anchor,decompress_nonanchor,ckbd_merge
 
+def build_schedule(slice_num):
+    """
+    生成并行调度表。
+    slice_num=4  → [[0], [1], [2, 3]]
+    slice_num=8  → [[0], [1], [2, 3], [4, 5, 6, 7]]
+    slice_num=10 → [[0], [1], [2, 3], [4, 5, 6, 7], [8, 9]]
+    """
+    schedule = []
+    idx = 0
+    step = 0
+    while idx < slice_num:
+        if step <= 1:
+            count = 1
+        else:
+            count = 2 ** (step - 1)
+        count = min(count, slice_num - idx)
+        schedule.append(list(range(idx, idx + count)))
+        idx += count
+        step += 1
+    return schedule
 
 class MLIC_our(CompressionModel):
     """_summary_
