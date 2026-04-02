@@ -17,6 +17,7 @@ from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperpr
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
 from parahydra_plus.lib.transform.synthesis import Para_SynthesisTransform
 from parahydra_plus.models.MLIC_our import MLIC_our
+from parahydra_plus.models.MLIC_new import channel_context_parallel
 import biwkv4  
 
 class ParaHydra_plus(nn.Module):
@@ -32,6 +33,8 @@ class ParaHydra_plus(nn.Module):
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
         elif (entropy_model == 'MLIC'):
             self.entropy_model = MLIC_our(N=N, M=M, slice_sizes=slice_sizes, **kwargs)
+        elif (entropy_model == 'MLIC_parallel'):
+            self.entropy_model = channel_context_parallel(N=N, M=M, slice_sizes=slice_sizes, **kwargs)
         else:
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 
