@@ -17,7 +17,7 @@ from parahydra_plus.models.entropy_model import AutoRegressEntropy_model,Hyperpr
 from parahydra_plus.lib.transform.analysis import AnalysisTransform
 from parahydra_plus.lib.transform.synthesis import Para_SynthesisTransform
 from parahydra_plus.models.MLIC_our import MLIC_our
-from parahydra_plus.models.MLIC_our import channel_context_parallel
+from parahydra_plus.models.MLIC_our import  MLIC_our_parallel
 import biwkv4  
 
 class ParaHydra_plus(nn.Module):
