@@ -579,7 +579,7 @@ class MLIC_our(CompressionModel):
 
 
 
-class channel_context_parallel(MLIC_our):
+class MLIC_our_parallel(MLIC_our):
 
     def __init__(self, N=192, M=320, slice_sizes=None, context_window=5, act=nn.GELU, **kwargs):
         if slice_sizes is None:
