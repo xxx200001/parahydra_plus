@@ -34,7 +34,7 @@ class ParaHydra_plus(nn.Module):
         elif (entropy_model == 'MLIC'):
             self.entropy_model = MLIC_our(N=N, M=M, slice_sizes=slice_sizes, **kwargs)
         elif (entropy_model == 'MLIC_parallel'):
-            self.entropy_model = channel_context_parallel(N=N, M=M, slice_sizes=slice_sizes, **kwargs)
+            self.entropy_model = MLIC_our_parallel(N=N, M=M, slice_sizes=slice_sizes, **kwargs)
         else:
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 
