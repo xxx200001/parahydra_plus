@@ -449,6 +449,10 @@ def parse_args(argv):
         "--save", action="store_true", help="Save model to disk"  # * 是否保存模型参数
     )
     parser.add_argument(
+        "--ckpt_save_dir", type=str, default=None,
+        help="Root directory for saving checkpoints. If not set, defaults to './checkpoints/{data_name}/{metric}/{model_name}/lamda{lmbda}/'"
+    )
+    parser.add_argument(
         "--resize", action="store_true", help="training use resize or randomcrop"  # * 暂时没用
     )
     parser.add_argument(

@@ -308,7 +308,11 @@ def main_logic(args, command_str=None):
         args.generator = set_seed(args.seed)
     
     print(args)
-    log_dir, experiment_id = get_output_folder('./checkpoints/{}/{}/{}/lamda{}/'.format(args.data_name, args.metric, args.model_name, int(args.lmbda)), 'train')
+    if args.ckpt_save_dir is not None:
+        ckpt_root = args.ckpt_save_dir
+    else:
+        ckpt_root = './checkpoints/{}/{}/{}/lamda{}/'.format(args.data_name, args.metric, args.model_name, int(args.lmbda))
+    log_dir, experiment_id = get_output_folder(ckpt_root, 'train')
     save_args_to_json(args, f"{log_dir}/config_used.json")
 
     
