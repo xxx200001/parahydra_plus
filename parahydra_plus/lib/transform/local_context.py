@@ -51,6 +51,9 @@ class InterChannelLocalContext(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = qk_scale or self.head_dim ** -0.5
+        self.unfold = nn.Unfold(
+            kernel_size=window_size, stride=1, padding=(window_size - 1) // 2
+        )
 
         # ── Step 1: Channel Token 投影层 ───────────────────────────────────────
         # 将每个通道在每个位置的局部窗口空间响应（w² 维向量）映射为一个 dc 维 token
@@ -90,10 +93,7 @@ class InterChannelLocalContext(nn.Module):
         # unfold 核大小为 w×w，padding=(w-1)//2，stride=1，输出 L=H*W 个窗口
         # 输入 y_an: (B, C, H, W)
         # unfold 后: (B, C * w², L)
-        unfold = nn.Unfold(
-            kernel_size=w, stride=1, padding=(w - 1) // 2
-        ).to(y_an.device)
-        windows = unfold(y_an)  # (B, C * w², L)
+        windows = self.unfold(y_an)  # (B, C * w², L)
         # print(f"[InterChannelLocalContext] unfold后: shape={windows.shape}, 期望=(B, C*w², L)={(B, C*w2, L)}")
 
         # windows[:, c * w² + k, l] = 通道 c 在空间位置 l 处窗口内第 k 个像素的值
@@ -502,16 +502,13 @@ class LocalContext(nn.Module):
             # print(f"[LocalContext.forward] 门控融合: g_sp+ g_ch拼接后: shape={g_concat.shape}, 期望=(B, 4C, H, W)={(B, 4*C, H, W)}")
 
             # 通过融合门控网络预测两个归一化权重
-            # fusion_gate: (B, 4C, H, W) → (B, 2, H, W)
-            # 输出两个通道分别表示 α_sp 和 α_ch（未归一化）
+            
             gate = self.fusion_gate(g_concat)  # (B, 2, H, W)
-            gate_sp = gate[:, 0:1]              # (B, 1, H, W)  spatial 权重
-            gate_ch = gate[:, 1:2]             # (B, 1, H, W)  channel 权重
 
-            # 归一化门控权重：使 α_sp + α_ch = 1，保证两个分支的权重和为 1
-            total = gate_sp + gate_ch + 1e-8
-            alpha_sp = gate_sp / total          # (B, 1, H, W)
-            alpha_ch = gate_ch / total          # (B, 1, H, W)
+            # 使用 softmax 归一化门控权重
+            gate = torch.softmax(gate, dim=1)   # (B, 2, H, W)
+            alpha_sp = gate[:, 0:1]              # (B, 1, H, W)  spatial 权重
+            alpha_ch = gate[:, 1:2]              # (B, 1, H, W)  channel 权重
             # print(f"[LocalContext.forward] 门控权重: α_sp范围=[{alpha_sp.min():.4f}, {alpha_sp.max():.4f}], "
             #       f"α_ch范围=[{alpha_ch.min():.4f}, {alpha_ch.max():.4f}], "
             #       f"α_sp+α_ch范围=[{(alpha_sp+alpha_ch).min():.4f}, {(alpha_sp+alpha_ch).max():.4f}]")
