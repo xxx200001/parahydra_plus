@@ -93,16 +93,34 @@ class MLIC_our(CompressionModel):
         # Gussian Conditional
         self.gaussian_conditional = GaussianConditional(None)
 
-        if kwargs and kwargs.get("local_context") == 'Multi_Resolution_LocalContext':
+        # ── 局部上下文模块实例化 ────────────────────────────────────────────────────
+        # 支持三种模式：
+        #   1. LocalContext（默认，原版）：只利用当前通道内部的空间邻域信息
+        #   2. LocalContext + enable_channel_branch=True（新增）：空间分支 + 通道间分支，通过自适应门控融合
+        #   3. Multi_Resolution_LocalContext：多尺度窗口注意力
+        # 从 kwargs 中提取 local_context 类型和 enable_channel_branch 开关
+        lc_type = kwargs.get("local_context") if kwargs else None
+        enable_ch_branch = kwargs.get("enable_channel_branch", False) if kwargs else False
+        channel_branch_num_heads = kwargs.get("channel_branch_num_heads", 2) if kwargs else 2
+
+        if lc_type == 'Multi_Resolution_LocalContext':
             print(f'Using Multi_Resolution_LocalContext')
             self.local_context = nn.ModuleList(
                 Multi_Resolution_LocalContext(dim=slice_sizes[i])
                 for i in range(self.slice_num)
-            )        
+            )
         else:
-            print(f'Using LocalContext')
+            # 默认使用 LocalContext，支持可选的通道间局部上下文分支
+            if enable_ch_branch:
+                print(f'Using LocalContext with Inter-Channel Enhanced Local Context (channel_branch_num_heads={channel_branch_num_heads})')
+            else:
+                print(f'Using LocalContext')
             self.local_context = nn.ModuleList(
-                LocalContext(dim=slice_sizes[i])
+                LocalContext(
+                    dim=slice_sizes[i],
+                    enable_channel_branch=enable_ch_branch,
+                    channel_branch_num_heads=channel_branch_num_heads
+                )
                 for i in range(self.slice_num)
             )
 

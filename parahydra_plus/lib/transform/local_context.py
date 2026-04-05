@@ -6,12 +6,167 @@ from torch.nn.init import trunc_normal_
 from parahydra_plus.lib.layers import MLP, build_position_index
 
 
+# =============================================================================
+# InterChannelLocalContext: 通道间局部上下文模块
+# =============================================================================
+class InterChannelLocalContext(nn.Module):
+    """
+    通道间局部上下文模块（Inter-Channel Enhanced Local Context）。
+
+    背景：原版 LocalContext 在处理 non-anchor 部分的熵参数时，只利用了"当前通道内部"的空间邻域信息。
+    但在解码当前 slice 时，同一 slice 内的其他通道的 anchor 部分已经解码完毕，其空间模式是可用的。
+
+    本模块的核心思想：
+        对每个空间位置 p，将所有 C 个通道在该位置的局部窗口空间响应，看成 C 个 channel token，
+        在通道维度上做 self-attention，让每个通道可以"借用"其他通道在相同位置的空间模式。
+
+    流程概述：
+        1. Unfold：对 y_an (B, C, H, W) 按窗口大小提取局部 patch，
+           得到 (B, C, w², L)，其中 w² 是窗口面积，L = H*W 是空间位置数。
+        2. Token 投影：将每个通道在每个位置的 w² 维窗口向量，映射为一个 dc 维的 channel token。
+           得到 (B*L, C, dc)。
+        3. 通道间 Self-Attention：对每个空间位置独立地做通道维度的 self-attention：
+           - Q/K/V 投影：(B*L, C, dc) → 各自 (B*L, C, dc)
+           - Reshape 为多头：(B*L, num_heads, C, head_dim)
+           - 计算注意力 A = softmax(Q @ K^T / sqrt(d_head))，形状 (B*L, num_heads, C, C)
+           - 加权聚合：out = A @ V，形状 (B*L, num_heads, C, head_dim)
+        4. 输出投影：将多头结果合并回 (B*L, C, dim)，再 reshape 为 (B, C, H, W)。
+
+    输入：
+        y_an: (B, C, H, W)  当前 slice 的 anchor 部分，所有通道在该位置的空间模式均已知
+    输出：
+        g_ch: (B, C, H, W)  通道间局部上下文特征，通道数保持为 C
+    """
+    def __init__(self, dim=32, window_size=5, num_heads=4, qk_scale=None):
+        """
+        参数：
+            dim: 输入特征的通道数，对应 anchor 的通道数 C
+            window_size: 局部窗口大小（与 LocalContext 中的 window_size 保持一致）
+            num_heads: 通道间 self-attention 的头数
+            qk_scale: Q-K 点积的缩放因子，默认为 head_dim ** -0.5
+        """
+        super().__init__()
+        self.dim = dim
+        self.window_size = window_size
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = qk_scale or self.head_dim ** -0.5
+
+        # ── Step 1: Channel Token 投影层 ───────────────────────────────────────
+        # 将每个通道在每个位置的局部窗口空间响应（w² 维向量）映射为一个 dc 维 token
+        # 这里 dc = dim（即 head_dim * num_heads = dim），投影不改变总维度
+        # 输入: (B*L, C, w²)  →  输出: (B*L, C, dim)
+        self.token_proj = nn.Linear(window_size * window_size, dim)
+
+        # ── Step 2: 通道间 Self-Attention 的 QKV 投影 ─────────────────────────
+        # 每个空间位置独立地做通道维度的注意力，Q/K/V 各自独立投影
+        # 输入/输出形状: (B*L, C, dim)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
+        self.v_proj = nn.Linear(dim, dim, bias=False)
+
+        # ── Step 3: 输出投影 ────────────────────────────────────────────────────
+        # 将注意力加权聚合后的结果映射回 dim*2 维，以便输出 (B, 2C, H, W)
+        self.out_proj = nn.Linear(dim*dim, dim * 2)
+
+        self.softmax = nn.Softmax(dim=-1)
+
+    def forward(self, y_an):
+        """
+        输入:
+            y_an: (B, C, H, W)  当前 slice 的 anchor 部分
+        输出:
+            g_ch: (B, C, H, W)  通道间局部上下文特征，维度与输入相同
+        """
+        B, C, H, W = y_an.shape
+        L = H * W  # 空间位置总数
+        w = self.window_size
+        w2 = w * w
+
+        # print(f"[InterChannelLocalContext] 输入 y_an: shape={y_an.shape}, "
+        #       f"B={B}, C={C}, H={H}, W={W}, L={L}, window_size={w}, w²={w2}")
+
+        # ── Step 1: Unfold 提取每个位置每个通道的局部窗口 ──────────────────────
+        # unfold 核大小为 w×w，padding=(w-1)//2，stride=1，输出 L=H*W 个窗口
+        # 输入 y_an: (B, C, H, W)
+        # unfold 后: (B, C * w², L)
+        unfold = nn.Unfold(
+            kernel_size=w, stride=1, padding=(w - 1) // 2
+        ).to(y_an.device)
+        windows = unfold(y_an)  # (B, C * w², L)
+        # print(f"[InterChannelLocalContext] unfold后: shape={windows.shape}, 期望=(B, C*w², L)={(B, C*w2, L)}")
+
+        # windows[:, c * w² + k, l] = 通道 c 在空间位置 l 处窗口内第 k 个像素的值
+        # 重排列: (B, C * w², L) → (B, C, w², L)
+        windows = windows.reshape(B, C, w2, L)
+        # print(f"[InterChannelLocalContext] reshape后: shape={windows.shape}, 期望=(B, C, w², L)={(B, C, w2, L)}")
+
+        # ── Step 2: 转换为 Channel Token ───────────────────────────────────────
+        # 每个通道在每个位置提取的 w² 维窗口向量，看成该通道在该位置的"空间响应 token"
+        # 转置: (B, C, w², L) → (B, L, C, w²)
+        # reshape: (B, L, C, w²) → (B*L, C, w²)
+        tokens = windows.permute(0, 3, 1, 2).contiguous()  # (B, L, C, w²)
+        tokens = tokens.reshape(B * L, C, w2)              # (B*L, C, w²)
+        # print(f"[InterChannelLocalContext] token投影前: shape={tokens.shape}, 期望=(B*L, C, w²)={(B*L, C, w2)}")
+
+        # 线性投影: (B*L, C, w²) → (B*L, C, dim)
+        # 将每个通道的窗口向量映射为一个 dim 维 token
+        tokens = self.token_proj(tokens)  # (B*L, C, dim)
+        # print(f"[InterChannelLocalContext] token投影后: shape={tokens.shape}, 期望=(B*L, C, dim)={(B*L, C, self.dim)}")
+
+        # ── Step 3: 通道间 Self-Attention ─────────────────────────────────────
+        # 对每个空间位置（独立地），在通道维度上做 self-attention
+        # Q, K, V: 各自 (B*L, C, dim)
+        Q = self.q_proj(tokens)
+        K = self.k_proj(tokens)
+        V = self.v_proj(tokens)
+        # print(f"[InterChannelLocalContext] Q/K/V: shape={Q.shape}, 期望=(B*L, C, dim)={(B*L, C, self.dim)}")
+
+        # Reshape 为多头形式: (B*L, C, dim) → (B*L, num_heads, C, head_dim)
+        # 其中 C (通道数) 变成了序列维度，num_heads 是注意力头维度
+        Q = Q.reshape(B * L, C, self.num_heads, self.head_dim).permute(0, 2, 1, 3)  # (B*L, num_heads, C, head_dim)
+        K = K.reshape(B * L, C, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        V = V.reshape(B * L, C, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        # print(f"[InterChannelLocalContext] Q(K/V)多头reshape后: shape={Q.shape}, "
+            #   f"期望=(B*L, num_heads, C, head_dim)={(B*L, self.num_heads, C, self.head_dim)}")
+
+        # 计算注意力矩阵: (B*L, num_heads, C, C)
+        # 含义：在位置 p，通道 c 应该从其他哪些通道借多少信息
+        attn = (Q @ K.transpose(-2, -1)) * self.scale  # (B*L, num_heads, C, C)
+        # print(f"[InterChannelLocalContext] 注意力矩阵: shape={attn.shape}, "
+        #       f"期望=(B*L, num_heads, C, C)={(B*L, self.num_heads, C, C)}, "
+        #       f"含义: 位置p的通道c从其他通道借多少信息")
+        attn = self.softmax(attn)
+
+        # 加权聚合: (B*L, num_heads, C, head_dim)
+        out = attn @ V
+        # print(f"[InterChannelLocalContext] 注意力加权聚合后: shape={out.shape}, 期望=(B*L, num_heads, C, head_dim)={(B*L, self.num_heads, C, self.head_dim)}")
+
+        # 合并多头: (B*L, num_heads, C, head_dim) → (B*L, C, dim)
+        out = out.permute(0, 2, 1, 3).reshape(B * L, C * self.dim)
+        out = self.out_proj(out)  # (B*L, 2*C)
+        # print(f"[InterChannelLocalContext] out_proj后: shape={out.shape}, 期望=(B*L, 2*C)={(B*L, 2*C)}")
+
+        # ── Step 4: Reshape 回 (B, 2C, H, W) ────────────────────────────────────
+        # 将 (B*L, C, dim*2) 重排为 (B, 2C, H, W)
+        # 先 reshape 成 (B, L, C, dim*2)，再按 dim 维度拆分成 (B, L, 2, C)
+        # 最后 reshape 成 (B, 2C, H, W)
+        g_ch = out.reshape(B, L, 2*C)  # (B, L, 2*C)
+        g_ch = g_ch.permute(0, 2, 1)             # (B, 2C, L)
+        g_ch = g_ch.reshape(B, 2 * C, H, W)        # (B, 2C, H, W)
+        # print(f"[InterChannelLocalContext] 最终输出 g_ch: shape={g_ch.shape}, 期望=(B, 2C, H, W)={(B, 2*C, H, W)}")
+
+        return g_ch
 
 
-
+# =============================================================================
+# LocalContext: 窗口棋盘注意力模块（支持通道间局部上下文分支）
+# =============================================================================
 class LocalContext(nn.Module):
     """_summary_
-    LocalContext类基于窗口的棋盘注意力机制（Window-based Checkerboard Attention），g_lc,attn,实现了局部空间上下文的捕捉
+    LocalContext类基于窗口的棋盘注意力机制（Window-based Checkerboard Attention），g_lc,attn,实现了局部空间上下文的捕捉。
+    支持可选的通道间局部上下文分支（Inter-Channel Local Context），通过自适应门控机制与空间分支融合，
+    使得模型能够同时利用：(1) 当前通道内部的空间邻域信息；(2) 当前slice内其他通道在相同位置的空间模式。
     """
     def __init__(self,
                  dim=32,
@@ -19,11 +174,14 @@ class LocalContext(nn.Module):
                  mlp_ratio=2.,
                  num_heads=2,
                  qkv_bias=True,
-                 qk_scale=None
+                 qk_scale=None,
+                 enable_channel_branch=False,
+                 channel_branch_num_heads=4
                 ) -> None:
         """_summary_
         1. __init__ 方法的整体功能
         __init__ 方法是LocalContext类的初始化构造函数，用于初始化LocalContext类的各参数与层结构。
+
         self.H：输入特征图的高度
         self.W：输入特征图的宽度
         self.dim：输入特征图的通道数
@@ -55,6 +213,16 @@ class LocalContext(nn.Module):
         self.attn_mask：一个注意力掩码，用于屏蔽无效的注意力权重
         self.fusion：一个卷积层，用于将局部窗口的特征融合为一个特征，输入通道数为dim，输出通道数为dim * 2
 
+        【新增：通道间局部上下文分支】
+        self.enable_channel_branch：是否启用通道间局部上下文分支
+        self.inter_channel_context：InterChannelLocalContext模块，用于建模"通道间的空间上下文"
+            - 对每个空间位置，提取所有通道在该位置的局部窗口特征，映射为 channel token
+            - 在 channel token 上做 self-attention，让不同通道在相同位置互相"借用"空间模式
+        self.channel_proj：将通道间上下文从 C 维映射到 C*2 维，以便与空间分支融合
+        self.fusion_gate：自适应门控网络，输入为空间分支输出 g_sp (B, 2C, H, W) 和通道分支输出 g_ch (B, 2C, H, W) 的拼接
+            (B, 4C, H, W) → (B, 2, H, W)，输出两个通道分别表示 spatial 和 channel 路径的归一化权重 α_sp, α_ch
+            最终融合：g = α_sp * g_sp + α_ch * g_ch
+
        2. __init__ 方法的参数
        dim：输入特征图的通道数
        window_size：将局部感知野视为一个窗口，其大小为window_size x window_size
@@ -62,6 +230,8 @@ class LocalContext(nn.Module):
        num_heads：注意力头的数量
        qkv_bias：是否在将输入特征映射为Q，K，V时使用偏置
        qk_scale：用作Q，K进行矩阵乘法时的缩放因子
+       enable_channel_branch：是否启用通道间局部上下文分支（默认关闭以保持与原版兼容）
+       channel_branch_num_heads：通道间 self-attention 的头数
         """
         """_summary_
         1.__init__方法的整体功能
@@ -91,13 +261,15 @@ class LocalContext(nn.Module):
         self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)：特征融合层，输入通道数为dim,输出通道数为dim*2,卷积核大小为window_size
         
         2.__init__方法的参数
-        dim(int)：输入特征的通道数
+        dim(int)：输入特征图的通道数
         window_size(int)：窗口大小
         mlp_ratio(float)：MLP层的扩展比例
         num_heads(int)：多头注意力机制的头数
         qkv_bias（bool）：是否在QKV投影中使用偏置
         qk_scale(float)：缩放因子，用于调整QK的缩放比例
-        
+        enable_channel_branch(bool)：是否启用通道间局部上下文分支
+        channel_branch_num_heads(int)：通道间self-attention的头数
+
         """
         super().__init__()
         self.H = -1
@@ -124,6 +296,25 @@ class LocalContext(nn.Module):
         #* relative_position_index[i*Ww + j][m*Ww + n] = (i-m + Wh-1) * 2*Ww-1 + (j-n + Ww-1)
         self.attn_mask = None
         self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
+
+        # ── 通道间局部上下文分支（新增）─────────────────────────────────────────────
+        # enable_channel_branch: 控制是否启用通道间分支；默认关闭以保持与原版模型完全兼容
+        self.enable_channel_branch = enable_channel_branch
+        if self.enable_channel_branch:
+            # InterChannelLocalContext: 在通道维度做局部 token 提取 + 通道间 self-attention
+            # 建模"通道间的空间上下文"：每个空间位置 p 的 C 个通道在各自局部窗口内的空间响应互相交互
+            self.inter_channel_context = InterChannelLocalContext(
+                dim=dim,
+                window_size=window_size,
+                num_heads=channel_branch_num_heads
+            )
+            # 自适应门控网络：输入空间分支 g_sp (B, 2C, H, W) 和通道分支 g_ch (B, 2C, H, W) 的拼接
+            # 输出两个通道的归一化权重 (B, 2, H, W)，分别对应 α_sp 和 α_ch，保证 α_sp + α_ch = 1
+            self.fusion_gate = nn.Sequential(
+                nn.Conv2d(dim * 4, dim * 2, kernel_size=1),
+                nn.GELU(),
+                nn.Conv2d(dim * 2, 2, kernel_size=1)
+            )
 
     def update_resolution(self, H, W, device, mask=None):
         """_summary_
@@ -177,11 +368,35 @@ class LocalContext(nn.Module):
 
     def forward(self, x):
         """_summary_
-        整体逻辑概述：
+        整体逻辑概述（enable_channel_branch=True 时）：
+            本方法实现了两路并行上下文提取 + 自适应融合的机制。
+
+            输入：x (B, C, H, W)  当前 slice 的 anchor 部分
+
+            分支一 —— 空间分支（原版逻辑，g_sp）：
+                对每个空间位置，只利用当前通道自身的空间邻域信息。
+                输出 g_sp: (B, 2C, H, W)
+
+            分支二 —— 通道间分支（新增逻辑，g_ch）：
+                对每个空间位置，提取所有通道在该位置的局部窗口，映射为 channel token，
+                在通道维度上做 self-attention，让通道之间互相"借用"空间模式。
+                输出 g_ch: (B, 2C, H, W)
+
+            融合 —— 自适应门控（enable_channel_branch=True 时）：
+                将 g_sp 和 g_ch 在通道维拼接 (B, 4C, H, W)，
+                通过 fusion_gate 预测两个归一化权重 α_sp, α_ch（满足 α_sp + α_ch = 1），
+                最终输出 g = α_sp * g_sp + α_ch * g_ch。
+
+            返回值：当 enable_channel_branch=True 时，返回 (B, 2C, H, W)；
+                   当 enable_channel_branch=False 时，仅返回空间分支结果 (B, 2C, H, W)，与原版行为完全一致。
         传入参数：x维度为(B, C, H, W)，表示当前的切片特征的锚点部分
-        返回值：x维度为(B, C, H, W)，表示当前的输入特征的局部特征
+        返回值：x维度为(B, C*2, H, W)，表示当前的输入特征的局部特征（空间分支 + 通道分支的融合结果）
         """
         B, C, H, W = x.shape #* 输入特征的维度为(B, C, H, W)
+        # print(f"[LocalContext.forward] 输入 x(anchor): shape={x.shape}, B={B}, C={C}, H={H}, W={W}, "
+        #       f"enable_channel_branch={self.enable_channel_branch}")
+        # 保存原始 anchor 输入，供通道间分支使用（x 在后续会被 reshape 为 (B, 2C, H, W)）
+        x_anchor = x
         L = H * W #L为输入特征中可以截取下的窗口数量
         self.update_resolution(H, W, x.device) #根据输入特征更新特征的维度信息，以及生成注意力掩码
         # [B, L, C]
@@ -265,7 +480,52 @@ class LocalContext(nn.Module):
         #x的维度为(B, L, C * 2)
         x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
         #将x的维度调整为(B, C * 2, H, W)
-        return x
+
+        # ── 分支一：空间分支 g_sp（原版逻辑，x 即为 g_sp）───────────────────────────
+        # x: (B, 2C, H, W)
+        g_sp = x
+        # print(f"[LocalContext.forward] 空间分支输出 g_sp: shape={g_sp.shape}, 期望=(B, 2C, H, W)={(B, 2*C, H, W)}")
+
+        # ── 分支二：通道间分支 g_ch（enable_channel_branch=True 时启用）────────────
+        if self.enable_channel_branch:
+            # 将原始 anchor 输入 (B, C, H, W) 送入通道间局部上下文模块
+            # inter_channel_context 对每个位置提取所有通道的局部窗口，映射为 channel token，
+            # 在通道维度上做 self-attention，让通道之间互相借用空间模式
+            # 输出: (B, 2C, H, W)
+            g_ch = self.inter_channel_context(x_anchor)  # (B, 2C, H, W)
+            # print(f"[LocalContext.forward] 通道间分支输出 g_ch: shape={g_ch.shape}, 期望=(B, 2C, H, W)={(B, 2*C, H, W)}")
+
+            # ── 自适应门控融合 ────────────────────────────────────────────────────
+            # 将空间分支 g_sp (B, 2C, H, W) 和通道分支 g_ch (B, 2C, H, W) 在通道维拼接
+            # 拼接后: (B, 4C, H, W)
+            g_concat = torch.cat([g_sp, g_ch], dim=1)  # (B, 4C, H, W)
+            # print(f"[LocalContext.forward] 门控融合: g_sp+ g_ch拼接后: shape={g_concat.shape}, 期望=(B, 4C, H, W)={(B, 4*C, H, W)}")
+
+            # 通过融合门控网络预测两个归一化权重
+            # fusion_gate: (B, 4C, H, W) → (B, 2, H, W)
+            # 输出两个通道分别表示 α_sp 和 α_ch（未归一化）
+            gate = self.fusion_gate(g_concat)  # (B, 2, H, W)
+            gate_sp = gate[:, 0:1]              # (B, 1, H, W)  spatial 权重
+            gate_ch = gate[:, 1:2]             # (B, 1, H, W)  channel 权重
+
+            # 归一化门控权重：使 α_sp + α_ch = 1，保证两个分支的权重和为 1
+            total = gate_sp + gate_ch + 1e-8
+            alpha_sp = gate_sp / total          # (B, 1, H, W)
+            alpha_ch = gate_ch / total          # (B, 1, H, W)
+            # print(f"[LocalContext.forward] 门控权重: α_sp范围=[{alpha_sp.min():.4f}, {alpha_sp.max():.4f}], "
+            #       f"α_ch范围=[{alpha_ch.min():.4f}, {alpha_ch.max():.4f}], "
+            #       f"α_sp+α_ch范围=[{(alpha_sp+alpha_ch).min():.4f}, {(alpha_sp+alpha_ch).max():.4f}]")
+
+            # 加权融合：g = α_sp * g_sp + α_ch * g_ch
+            g_fused = alpha_sp * g_sp + alpha_ch * g_ch  # (B, 2C, H, W)
+            # print(f"[LocalContext.forward] 最终输出 g_fused: shape={g_fused.shape}, 期望=(B, 2C, H, W)={(B, 2*C, H, W)}")
+
+            return g_fused
+        else:
+            # 当 enable_channel_branch=False 时，禁用通道间分支，
+            # 直接返回空间分支结果 g_sp，与原版 LocalContext 的行为完全一致
+            # pri nt(f"[LocalContext.forward] 通道间分支未启用，直接返回空间分支结果 g_sp")
+            return x
 
 
 class Multi_Resolution_LocalContext(nn.Module):
