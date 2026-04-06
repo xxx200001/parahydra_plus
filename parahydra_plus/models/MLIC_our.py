@@ -378,8 +378,7 @@ class MLIC_our(CompressionModel):
         hyper_scales, hyper_means = hyper_params.chunk(2, 1)
         #hyper_scales 的维度是 (1, M, H/16, W/16); hyper_means 的维度是 (1, M, H/16, W/16)
         
-        y_slices = y.chunk(self.slice_num, dim=1)
-        #* y_slices是一个长度为slice_num的列表，每个元素是一个维度为(1, M/slice_num = slice_ch, H/16, W/16)的张量
+        y_slices = torch.split(y, self.slice_sizes, dim=1)
         y_hat_slices = []
 
         cdf = self.gaussian_conditional.quantized_cdf.tolist()
@@ -622,11 +621,14 @@ class MLIC_our_parallel(MLIC_our):
     def __init__(self, N=192, M=320, slice_sizes=None, context_window=5, act=nn.GELU, **kwargs):
         if slice_sizes is None:
             slice_sizes = [M // 8] * 8
-        assert all(s == slice_sizes[0] for s in slice_sizes), \
-            f"并行模式要求所有 slice 大小相同，但 slice_sizes={slice_sizes}"
+        schedule = build_schedule(len(slice_sizes))
+        for step_indices in schedule:
+            step_sizes = [slice_sizes[i] for i in step_indices]
+            assert all(s == step_sizes[0] for s in step_sizes), \
+                f"并行模式要求同一 step 内的 slice 大小相同，但 step {step_indices} 的 slice_sizes={step_sizes}"
         super().__init__(N=N, M=M, slice_sizes=slice_sizes,
                          context_window=context_window, act=act, **kwargs)
-        self.schedule = build_schedule(self.slice_num)
+        self.schedule = schedule
 
     def forward(self, x):
         self.update_resolutions(x.size(2), x.size(3))
