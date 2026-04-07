@@ -111,7 +111,7 @@ class MLIC_our(CompressionModel):
             )
         else:
             # 默认使用 LocalContext，支持可选的通道间局部上下文分支
-            if enable_ch_branch:
+            if enable_ch_branch:    #* 如果要在局部中使用通道
                 print(f'Using LocalContext with Inter-Channel Enhanced Local Context (channel_branch_num_heads={channel_branch_num_heads})')
             else:
                 print(f'Using LocalContext')
