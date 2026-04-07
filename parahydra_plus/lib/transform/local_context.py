@@ -772,3 +772,269 @@ class Multi_Resolution_LocalContext(nn.Module):
         x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
 
         return x
+
+
+# =============================================================================
+# SpatialChannelLocalContext: 串行 Spatial+Channel 局部上下文模块
+# =============================================================================
+class SpatialChannelLocalContext(nn.Module):
+    """
+    串行 Spatial-Channel 局部上下文模块（Inter-Channel Enhanced Local Context）。
+
+    核心思想：
+        在单个 slice 的局部窗口内，先提取 spatial local context（checkerboard attention），
+        再基于 spatial 输出继续提取 channel local context（channel attention），
+        最后通过卷积融合与 MLP 输出。整个 channel 建模限制在局部窗口内部。
+
+    与现有模块的区别：
+        1. vs LocalContext:
+           LocalContext 只做 spatial attention，不建模通道依赖。
+           本模块在 spatial 之后串行追加 channel attention。
+
+        2. vs InterChannelLocalContext (旧版):
+           旧版把 spatial 和 channel 作为两个独立分支、通过 gate 融合。
+           本模块将 channel 嵌入 spatial 流程内部，是 context extraction 的一部分。
+
+        3. vs MLICv2 channel reweighting:
+           MLICv2 在完成 local context 提取、fold 回全局 feature map 后，
+           对整个 context 特征图做全局 channel reweighting。
+           本模块的 channel attention 作用范围仅限于单个局部窗口 (w×w)。
+
+    流程：
+        Input X ∈ (B, C, H, W)
+        → QKV 映射
+        → Unfold 成重叠窗口 (L=H*W 个 w×w 窗口)
+        → Spatial checkerboard attention (窗口内 w²×w² 注意力 + mask)
+        → Channel attention (窗口内 C×C 注意力，在 spatial 输出上)
+        → Conv 融合 (w×w → 1×1, C → 2C)
+        → Proj + MLP
+        Output Z ∈ (B, 2C, H, W)
+    """
+
+    def __init__(self,
+                 dim=32,
+                 window_size=5,
+                 mlp_ratio=2.,
+                 num_heads=2,
+                 qkv_bias=True,
+                 qk_scale=None
+                 ) -> None:
+        """
+        参数:
+            dim: 输入特征图的通道数 C
+            window_size: 局部窗口大小 w
+            mlp_ratio: MLP 隐藏层维度的扩展系数
+            num_heads: spatial attention 的注意力头数
+            qkv_bias: QKV 投影是否使用偏置
+            qk_scale: QK 点积的缩放因子
+        """
+        super().__init__()
+        self.H = -1
+        self.W = -1
+        self.dim = dim
+        self.window_size = window_size
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = qk_scale or self.head_dim ** -0.5
+
+        # ── Spatial Attention 组件（与 LocalContext 一致）──────────────────────
+        self.qkv_proj = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.unfold = nn.Unfold(
+            kernel_size=window_size, stride=1,
+            padding=(window_size - 1) // 2
+        )
+        self.relative_position_table = nn.Parameter(
+            torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads)
+        )
+        trunc_normal_(self.relative_position_table, std=0.02)
+        self.softmax = nn.Softmax(dim=-1)
+        self.norm1 = nn.LayerNorm(dim)
+        self.register_buffer(
+            "relative_position_index",
+            build_position_index((window_size, window_size))
+        )
+        self.attn_mask = None
+
+        # ── Channel Attention 组件（新增）─────────────────────────────────────
+        # channel attention 的缩放因子: 1/sqrt(w²)
+        # 因为 channel token 的维度是 w²，所以用 w² 做缩放
+        self.ch_scale = (window_size * window_size) ** -0.5
+        self.softmax_ch = nn.Softmax(dim=-1)
+
+        # ── 融合与输出（与 LocalContext 一致）─────────────────────────────────
+        self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
+        self.proj = nn.Linear(dim * 2, dim * 2)
+        self.mlp = MLP(
+            in_dim=dim * 2,
+            hidden_dim=int(dim * 2 * mlp_ratio),
+            out_dim=dim * 2
+        )
+        self.norm2 = nn.LayerNorm(dim * 2)
+
+    def update_resolution(self, H, W, device, mask=None):
+        """
+        根据输入分辨率更新 checkerboard attention mask。
+        接口与 LocalContext.update_resolution 完全一致，
+        以确保 MLIC_our.update_resolutions 中跨 slice 共享 mask 的逻辑兼容。
+        """
+        updated = False
+        if self.H != H or self.W != W:
+            self.H = H
+            self.W = W
+            if mask is not None:
+                self.attn_mask = mask.to(device)
+                updated = True
+                return updated
+            ckbd = torch.zeros((1, 2, H, W), requires_grad=False)
+            ckbd[:, :, 0::2, 1::2] = 1
+            ckbd[:, :, 1::2, 0::2] = 1
+            qk_windows = self.unfold(ckbd).permute(0, 2, 1).contiguous()
+            qk_windows = qk_windows.view(
+                1, H * W, 2, 1, self.window_size, self.window_size
+            ).permute(2, 0, 1, 3, 4, 5).contiguous()
+            q_windows, k_windows = qk_windows[0], qk_windows[1]
+            q = q_windows.reshape(
+                1, H * W, 1, self.window_size * self.window_size
+            ).permute(0, 1, 3, 2).contiguous()
+            k = k_windows.reshape(
+                1, H * W, 1, self.window_size * self.window_size
+            ).permute(0, 1, 3, 2).contiguous()
+            attn_mask = (q @ k.transpose(-2, -1).contiguous())
+            attn_mask = attn_mask.masked_fill(
+                attn_mask == 0., float(-100.0)
+            ).masked_fill(attn_mask == 1, float(0.0))
+            self.attn_mask = attn_mask[0].to(device).detach()
+            updated = True
+        return updated
+
+    def forward(self, x):
+        """
+        前向传播：串行 spatial + channel 局部上下文提取。
+
+        输入:
+            x: (B, C, H, W) 当前 slice 的 anchor 部分
+        输出:
+            out: (B, 2C, H, W) 局部上下文特征
+
+        流程:
+            1. Norm + QKV 映射
+            2. Unfold 成重叠窗口
+            3. Spatial checkerboard attention (窗口内)
+            4. Channel attention (窗口内, 在 spatial 输出上)
+            5. Conv 融合 + Proj + MLP
+        """
+        B, C, H, W = x.shape
+        L = H * W  # 窗口个数 = 空间位置数
+        w = self.window_size
+        w2 = w * w
+
+        self.update_resolution(H, W, x.device)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 1: Norm + QKV 映射
+        # ══════════════════════════════════════════════════════════════════════
+        # (B, C, H, W) → (B, L, C)
+        x_seq = x.reshape(B, C, L).permute(0, 2, 1).contiguous()
+        x_seq = self.norm1(x_seq)
+
+        # (B, L, C) → (B, L, 3C) → (B, H, W, 3, C) → (3, B, C, H, W)
+        qkv = self.qkv_proj(x_seq).reshape(B, H, W, 3, C).permute(
+            3, 0, 4, 1, 2
+        ).contiguous()
+        q, k, v = qkv[0], qkv[1], qkv[2]  # 各 (B, C, H, W)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 2: Unfold 成重叠窗口
+        # ══════════════════════════════════════════════════════════════════════
+        # 将 Q/K/V 拼接后统一 unfold
+        qkv_cat = torch.cat([q, k, v], dim=1)  # (B, 3C, H, W)
+        qkv_windows = self.unfold(qkv_cat).permute(0, 2, 1).contiguous()
+        # (B, L, 3C*w*w) → (3, B, L, C, w, w)
+        qkv_windows = qkv_windows.view(
+            B, L, 3, C, w, w
+        ).permute(2, 0, 1, 3, 4, 5).contiguous()
+        q_windows, k_windows, v_windows = (
+            qkv_windows[0], qkv_windows[1], qkv_windows[2]
+        )  # 各 (B, L, C, w, w)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 3: Spatial Checkerboard Attention (窗口内)
+        # ══════════════════════════════════════════════════════════════════════
+        # 拆分多头: (B, L, C, w, w) → (B, L, heads, w², head_dim)
+        q_w = q_windows.reshape(
+            B, L, self.head_dim, self.num_heads, w2
+        ).permute(0, 1, 3, 4, 2).contiguous()
+        k_w = k_windows.reshape(
+            B, L, self.head_dim, self.num_heads, w2
+        ).permute(0, 1, 3, 4, 2).contiguous()
+        v_w = v_windows.reshape(
+            B, L, self.head_dim, self.num_heads, w2
+        ).permute(0, 1, 3, 4, 2).contiguous()
+
+        # 计算 spatial attention: (B, L, heads, w², w²)
+        q_w = q_w * self.scale
+        attn = (q_w @ k_w.transpose(-2, -1).contiguous())
+
+        # 添加相对位置偏置
+        relative_position_bias = self.relative_position_table[
+            self.relative_position_index.view(-1)
+        ].view(w2, w2, -1).contiguous()
+        relative_position_bias = relative_position_bias.permute(
+            2, 0, 1
+        ).contiguous()  # (heads, w², w²)
+        attn = attn + relative_position_bias.unsqueeze(0).unsqueeze(1).contiguous()
+
+        # 添加 checkerboard mask
+        attn = attn + self.attn_mask.unsqueeze(0).unsqueeze(2).contiguous()
+        attn = self.softmax(attn)
+
+        # 聚合: (B, L, heads, w², head_dim)
+        spatial_out = (attn @ v_w)
+
+        # 恢复形状: → (B, L, w, w, heads, head_dim) → (B*L, C, w, w)
+        spatial_out = spatial_out.reshape(
+            B, L, self.num_heads, w, w, self.head_dim
+        ).permute(0, 1, 3, 4, 2, 5).contiguous()
+        spatial_out = spatial_out.reshape(B * L, w, w, C).permute(
+            0, 3, 1, 2
+        ).contiguous()
+        # spatial_out: (B*L, C, w, w) — 窗口级 spatial 输出
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 4: Channel Attention (窗口内, 在 spatial 输出上)
+        # ══════════════════════════════════════════════════════════════════════
+        # 将 spatial 输出展平空间维: (B*L, C, w, w) → (B*L, C, w²)
+        spatial_flat = spatial_out.reshape(B * L, C, w2)
+
+        # Channel attention: 将 C 个通道视为 token，每个 token 是 w² 维向量
+        # 不做 QKV 映射，直接使用 spatial 输出
+        # A^(ch) = softmax(Q @ K^T / sqrt(w²)), shape (B*L, C, C)
+        # 含义: 通道 i 和通道 j 在当前局部窗口内的空间响应相关性
+        ch_attn = torch.bmm(
+            spatial_flat, spatial_flat.transpose(1, 2)
+        ) * self.ch_scale  # (B*L, C, C)
+        ch_attn = self.softmax_ch(ch_attn)
+
+        # 聚合: Y^(ch) = A^(ch) @ V, shape (B*L, C, w²)
+        # 每个通道的窗口特征被其他通道的窗口特征加权聚合
+        ch_out = torch.bmm(ch_attn, spatial_flat)  # (B*L, C, w²)
+
+        # 恢复窗口形状: (B*L, C, w²) → (B*L, C, w, w)
+        ch_out = ch_out.reshape(B * L, C, w, w)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 5: Conv 融合 + Proj + MLP
+        # ══════════════════════════════════════════════════════════════════════
+        # Conv: (B*L, C, w, w) → (B*L, 2C, 1, 1) → (B, L, 2C)
+        x = self.fusion(ch_out).reshape(B, L, C * 2)
+
+        # Linear proj
+        x = self.proj(x)
+
+        # 残差 MLP
+        x = x + self.mlp(self.norm2(x))
+
+        # 恢复空间形状: (B, L, 2C) → (B, 2C, H, W)
+        x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+
+        return x

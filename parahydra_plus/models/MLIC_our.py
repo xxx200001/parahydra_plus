@@ -11,7 +11,7 @@ import time
 from compressai.ans import BufferedRansEncoder, RansDecoder
 from parahydra_plus.lib.transform.analysis import HyperAnalysis
 from parahydra_plus.lib.transform.synthesis import HyperSynthesis
-from parahydra_plus.lib.transform.local_context import LocalContext,Multi_Resolution_LocalContext
+from parahydra_plus.lib.transform.local_context import LocalContext,Multi_Resolution_LocalContext,SpatialChannelLocalContext
 from parahydra_plus.lib.transform.channel_context import ChannelContext,ChannelContext_BiWKV
 from parahydra_plus.lib.transform.entropy import EntropyParameters
 from parahydra_plus.lib.transform.quantization import LatentResidualPrediction
@@ -94,10 +94,11 @@ class MLIC_our(CompressionModel):
         self.gaussian_conditional = GaussianConditional(None)
 
         # ── 局部上下文模块实例化 ────────────────────────────────────────────────────
-        # 支持三种模式：
+        # 支持四种模式：
         #   1. LocalContext（默认，原版）：只利用当前通道内部的空间邻域信息
-        #   2. LocalContext + enable_channel_branch=True（新增）：空间分支 + 通道间分支，通过自适应门控融合
+        #   2. LocalContext + enable_channel_branch=True：空间分支 + 通道间分支，通过自适应门控融合
         #   3. Multi_Resolution_LocalContext：多尺度窗口注意力
+        #   4. SpatialChannelLocalContext：串行 spatial + channel 局部上下文（窗口内）
         # 从 kwargs 中提取 local_context 类型和 enable_channel_branch 开关
         lc_type = kwargs.get("local_context") if kwargs else None
         enable_ch_branch = kwargs.get("enable_channel_branch", False) if kwargs else False
@@ -107,6 +108,12 @@ class MLIC_our(CompressionModel):
             print(f'Using Multi_Resolution_LocalContext')
             self.local_context = nn.ModuleList(
                 Multi_Resolution_LocalContext(dim=slice_sizes[i])
+                for i in range(self.slice_num)
+            )
+        elif lc_type == 'SpatialChannelLocalContext':
+            print(f'Using SpatialChannelLocalContext (serial spatial + channel within windows)')
+            self.local_context = nn.ModuleList(
+                SpatialChannelLocalContext(dim=slice_sizes[i])
                 for i in range(self.slice_num)
             )
         else:
