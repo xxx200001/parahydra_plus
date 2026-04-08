@@ -101,8 +101,6 @@ class MLIC_our(CompressionModel):
         #   4. SpatialChannelLocalContext：串行 spatial + channel 局部上下文（窗口内）
         # 从 kwargs 中提取 local_context 类型和 enable_channel_branch 开关
         lc_type = kwargs.get("local_context") if kwargs else None
-        enable_ch_branch = kwargs.get("enable_channel_branch", False) if kwargs else False
-        channel_branch_num_heads = kwargs.get("channel_branch_num_heads", 2) if kwargs else 2
 
         if lc_type == 'Multi_Resolution_LocalContext':
             print(f'Using Multi_Resolution_LocalContext')
@@ -117,11 +115,8 @@ class MLIC_our(CompressionModel):
                 for i in range(self.slice_num)
             )
         else:
-            # 默认使用 LocalContext，支持可选的通道间局部上下文分支
-            if enable_ch_branch:    #* 如果要在局部中使用通道
-                print(f'Using LocalContext with Inter-Channel Enhanced Local Context (channel_branch_num_heads={channel_branch_num_heads})')
-            else:
-                print(f'Using LocalContext')
+            
+            print(f'Using LocalContext')
             self.local_context = nn.ModuleList(
                 LocalContext(
                     dim=slice_sizes[i]
