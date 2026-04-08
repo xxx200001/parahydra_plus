@@ -124,9 +124,7 @@ class MLIC_our(CompressionModel):
                 print(f'Using LocalContext')
             self.local_context = nn.ModuleList(
                 LocalContext(
-                    dim=slice_sizes[i],
-                    enable_channel_branch=enable_ch_branch,
-                    channel_branch_num_heads=channel_branch_num_heads
+                    dim=slice_sizes[i]
                 )
                 for i in range(self.slice_num)
             )
