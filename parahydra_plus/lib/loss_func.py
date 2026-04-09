@@ -70,15 +70,16 @@ class Multi_MSE_Loss(nn.Module):
 
         out["bpp_loss"] = 0
         out["mse_loss"] = 0
-        out["psnr"] = 0
+        out["psnr"] = torch.tensor(0.0, device=target[0].device)
 
         # 计算误差
         for i in range(num_camera):
             #* 遍历所有视点
             #* 假设当前为第i个视点
             out['bpp'+str(i)] = sum(
-                (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
+                (torch.log(likelihoods.clamp_min(1e-5)).sum() / (-math.log(2) * num_pixels))
                 for likelihoods in output['likelihoods'][i].values())
+            out['bpp'+str(i)] = torch.clamp(out['bpp'+str(i)], max=32.0)  # 每视点 bpp 上限保护
             #* out['bpp'+str(i)]  统计第i个视点的比特率损失
             #* output['likelihoods'][i] = {'y_likelihoods': y_likelihoods, 'z_likelihoods': z_likelihoods}
             #* torch.log(likelihoods) 用于统计 码率， .sum()进行求和
@@ -89,7 +90,7 @@ class Multi_MSE_Loss(nn.Module):
             if out["mse"+str(i)] > 0:
                 out["psnr"+str(i)] = 10 * (torch.log10(1 / out["mse"+str(i)])).mean()            
             else:
-                out["psnr"+str(i)] = 0
+                out["psnr"+str(i)] = torch.tensor(0.0, device=target[0].device)
             out["psnr"] += out["psnr"+str(i)]/num_camera
         
         out['loss'] = out['mse_loss'] + out['bpp_loss'] #* 总损失等于两部分损失之和
@@ -118,8 +119,9 @@ class Multi_MS_SSIM_Loss(nn.Module):
         # 计算误差
         for i in range(num_camera):
             out['bpp'+str(i)] = sum(
-                (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
+                (torch.log(likelihoods.clamp_min(1e-5)).sum() / (-math.log(2) * num_pixels))
                 for likelihoods in output['likelihoods'][i].values())
+            out['bpp'+str(i)] = torch.clamp(out['bpp'+str(i)], max=32.0)  # 每视点 bpp 上限保护
             out["ms_ssim"+str(i)] = 1 - self.ms_ssim(output['x_hat'][i], target[i])
             out["bpp_loss"] += out['bpp'+str(i)]/num_camera
             out['ms_ssim_loss'] += out["ms_ssim"+str(i)] /num_camera

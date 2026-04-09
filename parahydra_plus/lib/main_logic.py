@@ -128,8 +128,19 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
         out_criterion = criterion(out_net, d, args.lmbda)   #* criterion 计算主要损失（mse_loss 或 ms_ssim_loss）、bpp_loss、aux_loss
         
         # ── NaN/Inf 安全检查：跳过异常 batch ──
+        current_loss_val = out_criterion["loss"].item()
         if not torch.isfinite(out_criterion["loss"]):
-            print(f"[WARNING] Epoch {epoch}, batch {i}: loss is {out_criterion['loss'].item()}, skipping this batch.")
+            print(f"[WARNING] Epoch {epoch}, batch {i}: loss is {current_loss_val}, skipping this batch (NaN/Inf).")
+            optimizer.zero_grad()
+            if aux_optimizer is not None:
+                aux_optimizer.zero_grad()
+            is_fail += 1
+            continue
+        
+        # ── 异常大 loss 检测：防止极端梯度冲击 ──
+        loss_threshold = max(1e4, loss.avg * 10) if loss.count > 0 else 1e4
+        if current_loss_val > loss_threshold:
+            print(f"[WARNING] Epoch {epoch}, batch {i}: loss={current_loss_val:.2f} exceeds threshold={loss_threshold:.2f}, skipping this batch.")
             optimizer.zero_grad()
             if aux_optimizer is not None:
                 aux_optimizer.zero_grad()
