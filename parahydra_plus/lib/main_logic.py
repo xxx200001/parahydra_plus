@@ -127,12 +127,31 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
         #* out_net 是一个字典
         out_criterion = criterion(out_net, d, args.lmbda)   #* criterion 计算主要损失（mse_loss 或 ms_ssim_loss）、bpp_loss、aux_loss
         
+        # ── NaN/Inf 安全检查：跳过异常 batch ──
+        if not torch.isfinite(out_criterion["loss"]):
+            print(f"[WARNING] Epoch {epoch}, batch {i}: loss is {out_criterion['loss'].item()}, skipping this batch.")
+            optimizer.zero_grad()
+            if aux_optimizer is not None:
+                aux_optimizer.zero_grad()
+            is_fail += 1
+            continue
         
         out_criterion["loss"].backward()
         
         total_norm = calgradient_L2(model)  #* 计算模型的全损失梯度
         
+        # ── 梯度 NaN 检查 ──
+        if not math.isfinite(total_norm):
+            print(f"[WARNING] Epoch {epoch}, batch {i}: gradient norm is {total_norm}, skipping this batch.")
+            optimizer.zero_grad()
+            if aux_optimizer is not None:
+                aux_optimizer.zero_grad()
+            is_fail += 1
+            continue
+        
         mygradient_scheduler(model = model, epoch = epoch, currentepoch_gradient = total_norm)
+
+        total_norm_meter.update(total_norm)  #* 记录梯度范数
 
         optimizer.step()
 

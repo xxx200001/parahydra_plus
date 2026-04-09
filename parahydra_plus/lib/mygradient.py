@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import math
 
 def calgradient_L2(model):
     
@@ -50,6 +51,10 @@ class gradient_scheduler:
             else:
                 self.clip_max_norm = self.scale_factor * self.lastepoch_gradient
         
+        # NaN/Inf 保护：梯度已经是异常值时，强制裁剪
+        if not math.isfinite(self.currentepoch_gradient):
+            torch.nn.utils.clip_grad_norm_(model.parameters(), self.clip_max_norm)
+            return
         if(self.currentepoch_gradient > self.clip_max_norm):
 
             # print(f'In training epoch {epoch}, current_gradient is : {self.currentepoch_gradient}, clip_max_norm is {self.clip_max_norm}, Using the gradient clipping')

@@ -77,7 +77,7 @@ class Multi_MSE_Loss(nn.Module):
             #* 遍历所有视点
             #* 假设当前为第i个视点
             out['bpp'+str(i)] = sum(
-                (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+                (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
                 for likelihoods in output['likelihoods'][i].values())
             #* out['bpp'+str(i)]  统计第i个视点的比特率损失
             #* output['likelihoods'][i] = {'y_likelihoods': y_likelihoods, 'z_likelihoods': z_likelihoods}
@@ -118,7 +118,7 @@ class Multi_MS_SSIM_Loss(nn.Module):
         # 计算误差
         for i in range(num_camera):
             out['bpp'+str(i)] = sum(
-                (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+                (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
                 for likelihoods in output['likelihoods'][i].values())
             out["ms_ssim"+str(i)] = 1 - self.ms_ssim(output['x_hat'][i], target[i])
             out["bpp_loss"] += out['bpp'+str(i)]/num_camera
@@ -148,10 +148,10 @@ class MSE_Loss(nn.Module):
 
         # 计算误差
         out['bpp0'] = sum(
-            (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+            (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
             for likelihoods in output['likelihoods'][0].values())
         out['bpp1'] = sum(
-            (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+            (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
             for likelihoods in output['likelihoods'][1].values())        
         out["bpp_loss"] = (out['bpp0'] + out['bpp1'])/2
         out["mse0"] = self.mse(output['x_hat'][0], target1)
@@ -179,10 +179,10 @@ class MS_SSIM_Loss(nn.Module):
 
         # 计算误差
         out['bpp0'] = sum(
-            (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+            (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
             for likelihoods in output['likelihoods'][0].values())
         out['bpp1'] = sum(
-            (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
+            (torch.log(likelihoods.clamp_min(1e-9)).sum() / (-math.log(2) * num_pixels))
             for likelihoods in output['likelihoods'][1].values())        
         out["bpp_loss"] = (out['bpp0'] + out['bpp1'])/2
 
