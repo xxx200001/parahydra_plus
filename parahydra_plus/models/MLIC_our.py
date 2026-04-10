@@ -110,8 +110,9 @@ class MLIC_our(CompressionModel):
             )
         elif lc_type == 'SpatialChannelLocalContext':
             print(f'Using SpatialChannelLocalContext (serial spatial + channel within windows)')
+            enable_spatial_map = kwargs.get("enable_spatial_map", False)
             self.local_context = nn.ModuleList(
-                SpatialChannelLocalContext(dim=slice_sizes[i])
+                SpatialChannelLocalContext(dim=slice_sizes[i], enable_spatial_map=enable_spatial_map)
                 for i in range(self.slice_num)
             )
         else:

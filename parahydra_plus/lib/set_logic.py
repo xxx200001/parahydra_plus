@@ -114,7 +114,8 @@ def set_model(args):
     if args.model_name == "ParaHydra_plus":
         net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes,
                              channel_context = args.channel_context, local_context = args.local_context,
-                             enable_channel_branch=args.enable_channel_branch, channel_branch_num_heads=args.channel_branch_num_heads)
+                             enable_channel_branch=args.enable_channel_branch, channel_branch_num_heads=args.channel_branch_num_heads,
+                             enable_spatial_map=args.enable_spatial_map)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC_checkboard":
@@ -477,6 +478,8 @@ def parse_args(argv):
                         help="Enable inter-channel local context branch in LocalContext")
     parser.add_argument("--channel_branch_num_heads", type=int, default=2,
                         help="Number of heads in channel branch of LocalContext")
+    parser.add_argument("--enable_spatial_map", type=str2bool, default=False,
+                        help="Enable w^2->w^2 spatial mapping in SpatialChannelLocalContext")
     parser.add_argument("--i_model_path", type=str, help="Path to a checkpoint")
     parser.add_argument("--reset_lr", type=str2bool, default=False, help="Use reset lr after checkpoints")
     parser.add_argument("--reset_bestloss", type=str2bool, default=False, help="Use reset best_loss after checkpoints")

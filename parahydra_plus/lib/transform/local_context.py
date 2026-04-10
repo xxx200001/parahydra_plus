@@ -712,7 +712,8 @@ class SpatialChannelLocalContext(nn.Module):
                  mlp_ratio=2.,
                  num_heads=2,
                  qkv_bias=True,
-                 qk_scale=None
+                 qk_scale=None,
+                 enable_spatial_map=False
                  ) -> None:
         """
         参数:
@@ -722,6 +723,8 @@ class SpatialChannelLocalContext(nn.Module):
             num_heads: spatial attention 的注意力头数
             qkv_bias: QKV 投影是否使用偏置
             qk_scale: QK 点积的缩放因子
+            enable_spatial_map: 是否开启 spatial 映射层，在 spatial attention 之后、
+                                channel attention 之前对 w² 维窗口向量做 w²→w² 映射
         """
         super().__init__()
         self.H = -1
@@ -755,6 +758,13 @@ class SpatialChannelLocalContext(nn.Module):
         # 因为 channel token 的维度是 w²，所以用 w² 做缩放
         self.ch_scale = (window_size * window_size) ** -0.5
         self.softmax_ch = nn.Softmax(dim=-1)
+
+        # ── Spatial 映射层（可选）─────────────────────────────────────────────
+        # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
+        # spatial_flat 形状: (B*L, C, w²)，对通道维度保持不变，只对 w² 做映射
+        self.enable_spatial_map = enable_spatial_map
+        if self.enable_spatial_map:
+            self.spatial_map = nn.Linear(window_size * window_size , window_size * window_size)
 
         # ── 融合与输出（与 LocalContext 一致）─────────────────────────────────
         self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
@@ -900,6 +910,10 @@ class SpatialChannelLocalContext(nn.Module):
         # ══════════════════════════════════════════════════════════════════════
         # 将 spatial 输出展平空间维: (B*L, C, w, w) → (B*L, C, w²)
         spatial_flat = spatial_out.reshape(B * L, C, w2)
+
+        # 可选的 spatial 映射层: 对每个窗口的 w² 维向量做 w²→w² 线性映射
+        if self.enable_spatial_map:
+            spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
 
         # Channel attention: 将 C 个通道视为 token，每个 token 是 w² 维向量
         # 不做 QKV 映射，直接使用 spatial 输出
