@@ -759,6 +759,14 @@ class SpatialChannelLocalContext(nn.Module):
         self.ch_scale = (window_size * window_size) ** -0.5
         self.softmax_ch = nn.Softmax(dim=-1)
 
+        # ── Channel QKV 投影 ────────────────────────────────────────────────────
+        # 对 w² 维做独立的 Q/K/V 线性投影，使 channel attention 成为标准 Attention
+        # 每个通道是一个 token，token 特征维度是 w²，映射: w² → w²
+        w2 = window_size * window_size
+        self.ch_q_proj = nn.Linear(w2, w2, bias=False)
+        self.ch_k_proj = nn.Linear(w2, w2, bias=False)
+        self.ch_v_proj = nn.Linear(w2, w2, bias=False)
+
         # ── Spatial 映射层（可选）─────────────────────────────────────────────
         # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
         # spatial_flat 形状: (B*L, C, w²)，对通道维度保持不变，只对 w² 做映射
@@ -916,17 +924,21 @@ class SpatialChannelLocalContext(nn.Module):
             spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
 
         # Channel attention: 将 C 个通道视为 token，每个 token 是 w² 维向量
-        # 不做 QKV 映射，直接使用 spatial 输出
+        # 标准 Attention: 对 w² 维做独立的 Q/K/V 线性投影
+        ch_q = self.ch_q_proj(spatial_flat)  # (B*L, C, w²)
+        ch_k = self.ch_k_proj(spatial_flat)  # (B*L, C, w²)
+        ch_v = self.ch_v_proj(spatial_flat)  # (B*L, C, w²)
+
         # A^(ch) = softmax(Q @ K^T / sqrt(w²)), shape (B*L, C, C)
         # 含义: 通道 i 和通道 j 在当前局部窗口内的空间响应相关性
         ch_attn = torch.bmm(
-            spatial_flat, spatial_flat.transpose(1, 2)
+            ch_q, ch_k.transpose(1, 2)
         ) * self.ch_scale  # (B*L, C, C)
         ch_attn = self.softmax_ch(ch_attn)
 
         # 聚合: Y^(ch) = A^(ch) @ V, shape (B*L, C, w²)
         # 每个通道的窗口特征被其他通道的窗口特征加权聚合
-        ch_out = torch.bmm(ch_attn, spatial_flat)  # (B*L, C, w²)
+        ch_out = torch.bmm(ch_attn, ch_v)  # (B*L, C, w²)
 
         # 恢复窗口形状: (B*L, C, w²) → (B*L, C, w, w)
         ch_out = ch_out.reshape(B * L, C, w, w)
