@@ -372,7 +372,9 @@ def main_logic(args, command_str=None):
         decay_factor=args.lr_decay_factor,
     )
     mygradient_scheduler = gradient_scheduler(scale_facotr= args.gradient_scale_facotr, clip_max_norm = args.clip_max_norm if(args.clip_max_norm >0) else 1 ,
-                                              scheduler_type=args.gradient_type,)
+                                              scheduler_type=args.gradient_type,
+                                              adaptive_milestones=args.adaptive_milestones,
+                                              adaptive_interpolation=args.adaptive_interpolation,)
     
     criterion = set_loss(device, args)
 
@@ -401,7 +403,7 @@ def main_logic(args, command_str=None):
 
 
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
-            {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}')
+            {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}, clip_max_norm: {mygradient_scheduler.clip_max_norm:.2f}')
         loss = train_loss["loss"]
         lr_scheduler.step()
         lr_scheduler_aux.step()        
@@ -433,6 +435,7 @@ def main_logic(args, command_str=None):
             swanlab.log({"train": {"loss": train_loss["loss"],"RDloss": train_loss["rd_loss"], metric_name: train_loss[metric_name], "bpp_loss": train_loss["bpp_loss"],
                         "aux_loss": train_loss["aux_loss"], metric_dB_name: train_loss[metric_dB_name], 
                         "Learning rate" : current_lr, "best_loss": best_loss,
+                        "clip_max_norm": mygradient_scheduler.clip_max_norm,
                         }, }
             )            
         if args.save:

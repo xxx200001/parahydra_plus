@@ -551,13 +551,29 @@ def parse_args(argv):
                         default="maxnorm",
                         # default="scale",
                         # default="maxnorm",
-                        help="how to clip the gradient")
+                        choices=['scale', 'maxnorm', 'twophase', 'adaptive'],
+                        help="how to clip the gradient. 'adaptive' uses milestone-based decay.")
     parser.add_argument(
         "--clip_max_norm",
         default=50.0,  # * 默认值设置为50.0，表示使用梯度截断，截断到50
         type=float,
         help="gradient clipping max norm (default: %(default)s",
     )
+    parser.add_argument(
+        "--adaptive_milestones",
+        type=str,
+        default=None,
+        help="Milestones for adaptive gradient clipping, format: 'epoch1:norm1,epoch2:norm2,...'. "
+             "Example: '0:50,100:20,200:5,300:1' means use norm=50 for epoch 0~99, norm=20 for 100~199, etc."
+    )
+    parser.add_argument(
+        "--adaptive_interpolation",
+        type=str,
+        default='step',
+        choices=['step', 'linear', 'cosine'],
+        help="Interpolation between adaptive milestones: 'step' (discrete), 'linear' (smooth), 'cosine' (cosine annealing)"
+    )
+
     parser.add_argument(
         "--eval_epoch", #* 从这个轮数开始，每一轮做一个eval
         default=500,  # * 默认值设置为500
