@@ -713,7 +713,8 @@ class SpatialChannelLocalContext(nn.Module):
                  num_heads=2,
                  qkv_bias=True,
                  qk_scale=None,
-                 enable_spatial_map=False
+                 enable_spatial_map=False,
+                 sc_concat_mode=False
                  ) -> None:
         """
         参数:
@@ -784,6 +785,14 @@ class SpatialChannelLocalContext(nn.Module):
         )
         self.norm2 = nn.LayerNorm(dim * 2)
 
+        # ── sc_concat_mode: 双路输出模式 ──────────────────────────────────────
+        # 当 sc_concat_mode=True 时:
+        #   - spatial path: spatial_out → self.fusion → proj → MLP → (B, 2C, H, W)
+        #   - SC path:      spatial_out → channel_attn → fusion_sc → (B, C, H, W)
+        self.sc_concat_mode = sc_concat_mode
+        if sc_concat_mode:
+            self.fusion_sc = nn.Conv2d(dim, dim, kernel_size=window_size)
+
     def update_resolution(self, H, W, device, mask=None):
         """
         根据输入分辨率更新 checkerboard attention mask。
@@ -827,7 +836,12 @@ class SpatialChannelLocalContext(nn.Module):
         输入:
             x: (B, C, H, W) 当前 slice 的 anchor 部分
         输出:
-            out: (B, 2C, H, W) 局部上下文特征
+            sc_concat_mode=False:
+                out: (B, 2C, H, W) 局部上下文特征（内部融合，原始行为）
+            sc_concat_mode=True:
+                (spatial_ctx, sc_ctx): 元组
+                    spatial_ctx: (B, 2C, H, W) 纯空间局部上下文
+                    sc_ctx:      (B, C, H, W)  空间-通道上下文（额外补充信息）
 
         流程:
             1. Norm + QKV 映射
@@ -946,16 +960,35 @@ class SpatialChannelLocalContext(nn.Module):
         # ══════════════════════════════════════════════════════════════════════
         # Step 5: Conv 融合 + Proj + MLP
         # ══════════════════════════════════════════════════════════════════════
-        # Conv: (B*L, C, w, w) → (B*L, 2C, 1, 1) → (B, L, 2C)
-        x = self.fusion(ch_out).reshape(B, L, C * 2)
+        if self.sc_concat_mode:
+            # ── 双路输出模式 ──────────────────────────────────────────────────
+            # Spatial path: 直接从 spatial attention 输出，不经过 channel attention
+            # (B*L, C, w, w) → fusion → (B*L, 2C, 1, 1) → (B, L, 2C)
+            spatial_ctx = self.fusion(spatial_out).reshape(B, L, C * 2)
+            spatial_ctx = self.proj(spatial_ctx)
+            spatial_ctx = spatial_ctx + self.mlp(self.norm2(spatial_ctx))
+            spatial_ctx = spatial_ctx.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+            # spatial_ctx: (B, 2C, H, W) — 纯空间局部上下文
 
-        # Linear proj
-        x = self.proj(x)
+            # SC path: 经过 channel attention 后轻量输出
+            # (B*L, C, w, w) → fusion_sc → (B*L, C, 1, 1) → (B, C, H, W)
+            sc_ctx = self.fusion_sc(ch_out).reshape(B, L, C)
+            sc_ctx = sc_ctx.permute(0, 2, 1).reshape(B, C, H, W).contiguous()
+            # sc_ctx: (B, C, H, W) — 空间-通道上下文（额外补充信息）
 
-        # 残差 MLP
-        x = x + self.mlp(self.norm2(x))
+            return spatial_ctx, sc_ctx
+        else:
+            # ── 原始行为：内部融合 ────────────────────────────────────────────
+            # Conv: (B*L, C, w, w) → (B*L, 2C, 1, 1) → (B, L, 2C)
+            x = self.fusion(ch_out).reshape(B, L, C * 2)
 
-        # 恢复空间形状: (B, L, 2C) → (B, 2C, H, W)
-        x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+            # Linear proj
+            x = self.proj(x)
 
-        return x
+            # 残差 MLP
+            x = x + self.mlp(self.norm2(x))
+
+            # 恢复空间形状: (B, L, 2C) → (B, 2C, H, W)
+            x = x.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+
+            return x
