@@ -761,12 +761,12 @@ class SpatialChannelLocalContext(nn.Module):
         self.softmax_ch = nn.Softmax(dim=-1)
 
         # ── Channel QKV 投影 ────────────────────────────────────────────────────
-        # 对 w² 维做独立的 Q/K/V 线性投影，使 channel attention 成为标准 Attention
-        # 每个通道是一个 token，token 特征维度是 w²，映射: w² → w²
-        w2 = window_size * window_size
-        self.ch_q_proj = nn.Linear(w2, w2, bias=False)
-        self.ch_k_proj = nn.Linear(w2, w2, bias=False)
-        self.ch_v_proj = nn.Linear(w2, w2, bias=False)
+        # 使用 1×1 卷积对通道维做 Q/K/V 投影，保持空间位置的平移等变性
+        # 输入 (B*L, C, w²): C 为通道数，w² 为序列长度
+        # Conv1d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
+        self.ch_q_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
+        self.ch_k_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
+        self.ch_v_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
 
         # ── Spatial 映射层（可选）─────────────────────────────────────────────
         # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
@@ -938,7 +938,7 @@ class SpatialChannelLocalContext(nn.Module):
             spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
 
         # Channel attention: 将 C 个通道视为 token，每个 token 是 w² 维向量
-        # 标准 Attention: 对 w² 维做独立的 Q/K/V 线性投影
+        # 使用 1×1 卷积对通道维做 Q/K/V 投影（在每个空间位置混合通道特征）
         ch_q = self.ch_q_proj(spatial_flat)  # (B*L, C, w²)
         ch_k = self.ch_k_proj(spatial_flat)  # (B*L, C, w²)
         ch_v = self.ch_v_proj(spatial_flat)  # (B*L, C, w²)
