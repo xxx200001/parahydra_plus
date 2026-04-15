@@ -610,6 +610,10 @@ def parse_args(argv):
         help="use crop"
     )
     parser.add_argument("--use_pruning", type=str2bool, default=False, help="Use pruning in optuna (True/False)")
+    parser.add_argument("--debug_slices", type=str2bool, default=False,
+                        help="启用 slice 级别的 debug 诊断，监控每个 slice 的中间值、梯度、loss 分项 (True/False)")
+    parser.add_argument("--debug_verbose", type=int, default=1,
+                        help="Debug 输出详细等级: 0=仅异常, 1=摘要+首末slice, 2=每个batch每个slice全量输出")
     # STEP 5: 设置默认值来自 config
     parser.set_defaults(**defaults)
 

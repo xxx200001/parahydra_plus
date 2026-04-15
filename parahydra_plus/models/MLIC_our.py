@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import copy
 import time
 from compressai.ans import BufferedRansEncoder, RansDecoder
+from parahydra_plus.lib.debug_utils import get_debugger
 from parahydra_plus.lib.transform.analysis import HyperAnalysis
 from parahydra_plus.lib.transform.synthesis import HyperSynthesis
 from parahydra_plus.lib.transform.local_context import LocalContext,Multi_Resolution_LocalContext,SpatialChannelLocalContext
@@ -48,6 +49,8 @@ class MLIC_our(CompressionModel):
         slice_sizes = None,
         context_window = 5,
         act = nn.GELU, **kwargs):
+        # debug 状态：由外部 training loop 设置
+        # 仅在 self._debug_enabled=True 时执行 debug 采集
         """_summary_
         1. __init__ 方法的整体功能
         __init__ 方法是 MLIC类的初始化构造函数，用于初始 MLIC类的各参数与层结构。
@@ -165,6 +168,16 @@ class MLIC_our(CompressionModel):
             for i in range(self.slice_num)
         )
 
+        # debug 状态初始化
+        self._debug_enabled = False
+        self._debug_epoch = None
+        self._debug_batch = None
+
+    def set_debug_context(self, enabled, epoch=None, batch_idx=None):
+        """由 training loop 调用，设置当前 batch 的 debug 上下文。"""
+        self._debug_enabled = enabled
+        self._debug_epoch = epoch
+        self._debug_batch = batch_idx
 
     def forward(self, x):
         """
@@ -261,6 +274,21 @@ class MLIC_our(CompressionModel):
                 y_hat_slices.append(y_hat_slice)#将当前切片的重建值加入到y_hat_slices中
                 y_likelihoods.append(y_slice_likelihoods)#将当前切片的似然估计值加入到y_likelihoods中
 
+                # ── Debug: 记录 slice 0 的中间值 ──
+                if self._debug_enabled:
+                    dbg = get_debugger()
+                    if dbg and dbg.enabled:
+                        dbg.check_forward_slice(
+                            idx=0, slice_num=self.slice_num,
+                            y_slice=y_slice, slice_anchor=slice_anchor,
+                            slice_nonanchor=slice_nonanchor,
+                            scales_anchor=scales_anchor, means_anchor=means_anchor,
+                            scales_nonanchor=scales_nonanchor, means_nonanchor=means_nonanchor,
+                            y_hat_slice=y_hat_slice, y_slice_likelihoods=y_slice_likelihoods,
+                            local_ctx=local_ctx, channel_ctx=None,
+                            epoch=self._debug_epoch, batch_idx=self._debug_batch,
+                        )
+
             else:#对于除第一个切片外的其他切片进行处理
 
                 channel_ctx = self.channel_context[idx](torch.cat(y_hat_slices, dim=1))
@@ -314,6 +342,21 @@ class MLIC_our(CompressionModel):
                 #y_hat_slice的维度为（num_camera*B, slice_ch, H/16, W/16）
                 y_hat_slices.append(y_hat_slice)#将当前切片的重建值加入到y_hat_slices中
                 y_likelihoods.append(y_slice_likelihoods)#将当前切片的似然估计值加入到y_likelihoods中
+
+                # ── Debug: 记录 slice idx>0 的中间值 ──
+                if self._debug_enabled:
+                    dbg = get_debugger()
+                    if dbg and dbg.enabled:
+                        dbg.check_forward_slice(
+                            idx=idx, slice_num=self.slice_num,
+                            y_slice=y_slice, slice_anchor=slice_anchor,
+                            slice_nonanchor=slice_nonanchor,
+                            scales_anchor=scales_anchor, means_anchor=means_anchor,
+                            scales_nonanchor=scales_nonanchor, means_nonanchor=means_nonanchor,
+                            y_hat_slice=y_hat_slice, y_slice_likelihoods=y_slice_likelihoods,
+                            local_ctx=local_ctx, channel_ctx=channel_ctx,
+                            epoch=self._debug_epoch, batch_idx=self._debug_batch,
+                        )
 
         y_hat = torch.cat(y_hat_slices, dim=1) #将所有切片的重建值拼接起来，得到最终的重建值
         #y_hat的维度为（num_camera*B, M, H/16, W/16）

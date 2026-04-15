@@ -19,6 +19,7 @@ set_loss,load_my_model,set_metric,compute_aux_loss,set_datasets
 
 from parahydra_plus.lib.mygradient import gradient_scheduler,calgradient_L2
 from parahydra_plus.lib.myLrScheduler import set_LrScheduler
+from parahydra_plus.lib.debug_utils import init_debugger, get_debugger
 import numpy as np
 
 import yaml
@@ -109,6 +110,10 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
     else:
         iterator = train_dataloader
 
+    # ── Debug: 决定本 epoch 的 debug 策略 ──
+    debug_enabled = getattr(args, 'debug_slices', False)
+    dbg = get_debugger()
+
     for i, batch in enumerate(iterator):
 
 
@@ -122,14 +127,31 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
         if aux_optimizer is not None:
             aux_optimizer.zero_grad()
 
+        # ── Debug: 设置 forward pass 的 debug 上下文 ──
+        # 前3个batch + 每50个batch采样一次，避免过多输出
+        should_debug_this_batch = debug_enabled and (i < 3 or i % 50 == 0)
+        if hasattr(model, 'set_debug_context'):
+            model.set_debug_context(should_debug_this_batch, epoch=epoch, batch_idx=i)
+        elif hasattr(model, 'module') and hasattr(model.module, 'set_debug_context'):
+            model.module.set_debug_context(should_debug_this_batch, epoch=epoch, batch_idx=i)
+
         out_net = model(d)  #* 过 model(d) 计算输出 out_net。#
         
         #* out_net 是一个字典
         out_criterion = criterion(out_net, d, args.lmbda)   #* criterion 计算主要损失（mse_loss 或 ms_ssim_loss）、bpp_loss、aux_loss
         
+        # ── Debug: 检查 loss 分项 ──
+        if should_debug_this_batch and dbg and dbg.enabled:
+            dbg.check_loss_components(out_criterion, epoch, i, args.num_camera)
+
         # ── NaN/Inf 安全检查：跳过异常 batch ──
         if not torch.isfinite(out_criterion["loss"]):
             print(f"[WARNING] Epoch {epoch}, batch {i}: loss is {out_criterion['loss'].item()}, skipping this batch.")
+            # ── Debug: NaN loss 时做详细诊断 ──
+            if debug_enabled and dbg and dbg.enabled:
+                dbg._log(f"\n[DEBUG-CRITICAL] Epoch {epoch}, Batch {i}: loss={out_criterion['loss'].item()}, 启动紧急诊断...")
+                dbg.check_loss_components(out_criterion, epoch, i, args.num_camera)
+                dbg.check_model_params(model, epoch, i)
             optimizer.zero_grad()
             if aux_optimizer is not None:
                 aux_optimizer.zero_grad()
@@ -140,9 +162,18 @@ def train_one_epoch(model,device, criterion, train_dataloader, optimizer, aux_op
         
         total_norm = calgradient_L2(model)  #* 计算模型的全损失梯度
         
+        # ── Debug: 检查逐模块梯度 ──
+        if should_debug_this_batch and dbg and dbg.enabled:
+            dbg.check_gradient_per_module(model, epoch, i)
+        
         # ── 梯度 NaN 检查 ──
         if not math.isfinite(total_norm):
             print(f"[WARNING] Epoch {epoch}, batch {i}: gradient norm is {total_norm}, skipping this batch.")
+            # ── Debug: NaN gradient 时做详细诊断 ──
+            if debug_enabled and dbg and dbg.enabled:
+                dbg._log(f"\n[DEBUG-CRITICAL] Epoch {epoch}, Batch {i}: grad_norm={total_norm}, 启动紧急诊断...")
+                dbg.check_gradient_per_module(model, epoch, i)
+                dbg.check_model_params(model, epoch, i)
             optimizer.zero_grad()
             if aux_optimizer is not None:
                 aux_optimizer.zero_grad()
@@ -383,6 +414,15 @@ def main_logic(args, command_str=None):
 
     #* 设置评价函数
 
+    # ── Debug: 初始化 debugger ──
+    if getattr(args, 'debug_slices', False):
+        debug_log_dir = os.path.join(log_dir, 'debug_logs')
+        debug_verbose = getattr(args, 'debug_verbose', 1)
+        slice_debugger = init_debugger(log_dir=debug_log_dir, enabled=True, verbose_level=debug_verbose)
+        print(f'[DEBUG] SliceDebugger 已启用, 日志目录: {debug_log_dir}, verbose_level={debug_verbose}')
+    else:
+        init_debugger(enabled=False)  # 创建一个禁用的 debugger，避免后续代码报错
+
     for epoch in range(last_epoch, args.epochs):
 
         print('')
@@ -390,6 +430,11 @@ def main_logic(args, command_str=None):
         current_lr = optimizer.param_groups[0]['lr']
         train_loss = train_one_epoch(net, device , criterion, train_dataloader, optimizer, aux_optimizer, epoch, mygradient_scheduler, args)   
 
+        # ── Debug: epoch 结束汇总 ──
+        if getattr(args, 'debug_slices', False):
+            dbg = get_debugger()
+            if dbg:
+                dbg.epoch_summary(epoch)
 
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}, clip_max_norm: {mygradient_scheduler.clip_max_norm:.2f}')

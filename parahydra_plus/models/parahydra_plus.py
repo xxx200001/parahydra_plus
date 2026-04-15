@@ -38,6 +38,11 @@ class ParaHydra_plus(nn.Module):
         else:
             self.entropy_model = AutoRegressEntropy_model(N=N, M=M ,num_camera=self.num_camera)
 
+    def set_debug_context(self, enabled, epoch=None, batch_idx=None):
+        """传递 debug 上下文到 entropy_model。"""
+        if hasattr(self.entropy_model, 'set_debug_context'):
+            self.entropy_model.set_debug_context(enabled, epoch, batch_idx)
+
     def forward(self, x):
         """_summary_
 
