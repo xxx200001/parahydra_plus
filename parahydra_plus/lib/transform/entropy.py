@@ -5,14 +5,8 @@ from lib.layers.attention import MLP
 
 
 class EntropyParameters(nn.Module):
-    def __init__(self, in_dim, out_dim, act=nn.GELU) -> None:
+    def __init__(self, in_dim, out_dim, mid_dim1=64, mid_dim2=32, mid_dim3=16, act=nn.GELU) -> None:
         super().__init__()
-        # 自适应中间维度：保证信息瓶颈不会过窄
-        # 基线: max(in_dim, out_dim) 的分数递减
-        base = max(in_dim, out_dim)
-        mid_dim1 = max(64, base * 5 // 8)   # ≈62.5% of base
-        mid_dim2 = max(32, base * 3 // 8)   # ≈37.5% of base
-        mid_dim3 = max(16, base * 2 // 8)   # ≈25%   of base
         self.fusion = nn.Sequential(
             nn.Conv2d(in_dim, mid_dim1, kernel_size=1, stride=1, padding=0),
             act(),
