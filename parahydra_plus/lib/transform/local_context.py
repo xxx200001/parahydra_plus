@@ -788,10 +788,18 @@ class SpatialChannelLocalContext(nn.Module):
         # ── sc_concat_mode: 双路输出模式 ──────────────────────────────────────
         # 当 sc_concat_mode=True 时:
         #   - spatial path: spatial_out → self.fusion → proj → MLP → (B, 2C, H, W)
-        #   - SC path:      spatial_out → channel_attn → fusion_sc → (B, C, H, W)
+        #   - SC path:      ch_out → fusion_sc → proj_sc → MLP_sc → (B, 2C, H, W)
+        #   - 内部拼接后返回 (B, 4C, H, W)，调用处无需额外分支
         self.sc_concat_mode = sc_concat_mode
         if sc_concat_mode:
-            self.fusion_sc = nn.Conv2d(dim, dim, kernel_size=window_size)
+            self.fusion_sc = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
+            self.proj_sc = nn.Linear(dim * 2, dim * 2)
+            self.mlp_sc = MLP(
+                in_dim=dim * 2,
+                hidden_dim=int(dim * 2 * mlp_ratio),
+                out_dim=dim * 2
+            )
+            self.norm2_sc = nn.LayerNorm(dim * 2)
 
     def update_resolution(self, H, W, device, mask=None):
         """
@@ -839,9 +847,7 @@ class SpatialChannelLocalContext(nn.Module):
             sc_concat_mode=False:
                 out: (B, 2C, H, W) 局部上下文特征（内部融合，原始行为）
             sc_concat_mode=True:
-                (spatial_ctx, sc_ctx): 元组
-                    spatial_ctx: (B, 2C, H, W) 纯空间局部上下文
-                    sc_ctx:      (B, C, H, W)  空间-通道上下文（额外补充信息）
+                out: (B, 4C, H, W) spatial_ctx(2C) 与 sc_ctx(2C) 内部拼接
 
         流程:
             1. Norm + QKV 映射
@@ -961,7 +967,7 @@ class SpatialChannelLocalContext(nn.Module):
         # Step 5: Conv 融合 + Proj + MLP
         # ══════════════════════════════════════════════════════════════════════
         if self.sc_concat_mode:
-            # ── 双路输出模式 ──────────────────────────────────────────────────
+            # ── 双路输出模式（内部拼接）────────────────────────────────────────
             # Spatial path: 直接从 spatial attention 输出，不经过 channel attention
             # (B*L, C, w, w) → fusion → (B*L, 2C, 1, 1) → (B, L, 2C)
             spatial_ctx = self.fusion(spatial_out).reshape(B, L, C * 2)
@@ -970,13 +976,16 @@ class SpatialChannelLocalContext(nn.Module):
             spatial_ctx = spatial_ctx.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
             # spatial_ctx: (B, 2C, H, W) — 纯空间局部上下文
 
-            # SC path: 经过 channel attention 后轻量输出
-            # (B*L, C, w, w) → fusion_sc → (B*L, C, 1, 1) → (B, C, H, W)
-            sc_ctx = self.fusion_sc(ch_out).reshape(B, L, C)
-            sc_ctx = sc_ctx.permute(0, 2, 1).reshape(B, C, H, W).contiguous()
-            # sc_ctx: (B, C, H, W) — 空间-通道上下文（额外补充信息）
+            # SC path: 经过 channel attention 后，同样输出 2C
+            # (B*L, C, w, w) → fusion_sc → (B*L, 2C, 1, 1) → (B, L, 2C)
+            sc_ctx = self.fusion_sc(ch_out).reshape(B, L, C * 2)
+            sc_ctx = self.proj_sc(sc_ctx)
+            sc_ctx = sc_ctx + self.mlp_sc(self.norm2_sc(sc_ctx))
+            sc_ctx = sc_ctx.permute(0, 2, 1).reshape(B, C * 2, H, W).contiguous()
+            # sc_ctx: (B, 2C, H, W) — 空间-通道上下文
 
-            return spatial_ctx, sc_ctx
+            # 内部拼接: (B, 4C, H, W)
+            return torch.cat([spatial_ctx, sc_ctx], dim=1)
         else:
             # ── 原始行为：内部融合 ────────────────────────────────────────────
             # Conv: (B*L, C, w, w) → (B*L, 2C, 1, 1) → (B, L, 2C)

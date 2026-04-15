@@ -145,10 +145,10 @@ class MLIC_our(CompressionModel):
             if i else EntropyParameters(in_dim=M * 2, out_dim=slice_sizes[i] * 2)
             for i in range(self.slice_num)
         )
-        # sc_concat_mode 时 local_context 返回 (spatial_ctx: 2C, sc_ctx: C)
-        # 非锚点输入 = local_ctx(2C) + [sc_ctx(C)] + channel_ctx(C) + hyper(2M)
-        # 因此 sc_concat_mode 下每处 in_dim 增加 C
-        sc_extra = 1 if getattr(self, 'sc_concat_mode', False) else 0
+        # sc_concat_mode 时 local_context 内部拼接返回 (B, 4C, H, W)
+        # 非锚点输入 = local_ctx(2C 或 4C) + channel_ctx(C) + hyper(2M)
+        # 因此 sc_concat_mode 下每处 in_dim 增加 2C
+        sc_extra = 2 if getattr(self, 'sc_concat_mode', False) else 0
         self.entropy_parameters_nonanchor = nn.ModuleList(
             EntropyParameters(in_dim=M * 2 + slice_sizes[i] * (3 + sc_extra), out_dim=slice_sizes[i] * 2)
             if i else EntropyParameters(in_dim=M * 2 + slice_sizes[i] * (2 + sc_extra), out_dim=slice_sizes[i] * 2)
@@ -232,13 +232,8 @@ class MLIC_our(CompressionModel):
                 
                 # Non-anchor
                 # local_ctx: [B, H, W, 2 * C]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw  # (B,2C,H,W), (B,C,H,W)
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
                 #利用局部空间上下文和超先验参数生成非锚点的熵参数
                 # params_nonanchor的维度为（num_camera*B, slice_ch*2, H/16, W/16）
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)#将非锚点的熵参数分为两部分，分别为非锚点的标准差和均值
@@ -293,13 +288,8 @@ class MLIC_our(CompressionModel):
 
                 #* Non-anchor(Use spatial context, channel context and hyper params)
                 # ctx_params: [B, H, W, 2 * C]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw  # (B,2C,H,W), (B,C,H,W)
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, channel_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
                 #利用局部空间上下文，通道上下文和超先验参数生成非锚点的熵参数
                 # params_nonanchor的维度为（num_camera*B, slice_ch*2, H/16, W/16）
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)#将非锚点的熵参数分为两部分，分别为非锚点的标准差和均值
@@ -431,13 +421,8 @@ class MLIC_our(CompressionModel):
                 
                 # Non-anchor
                 # local_ctx: [B,2 * C, H, W]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
                 # params_nonanchor的维度为(1, slice_ch*2, H/16, W/16)
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 #* scales_nonanchor, means_nonanchor 的维度均为:(1,slice_ch, H/16, W/16)
@@ -478,13 +463,8 @@ class MLIC_our(CompressionModel):
                 
                 #* Non-anchor(Use spatial context, channel context and hyper params)
                 # local_ctx: [B,2 * C, H, W]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, channel_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
                 #* params_nonanchor的维度(1, slice_ch*2, H/16, W/16)
                 
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
@@ -562,13 +542,8 @@ class MLIC_our(CompressionModel):
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
                 # local_ctx: [B,2 * C, H, W]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
@@ -596,13 +571,8 @@ class MLIC_our(CompressionModel):
                 slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
                 # Non-anchor
                 # local_ctx: [B,2 * C, H, W]
-                local_ctx_raw = self.local_context[idx](slice_anchor)
-                if self.sc_concat_mode:
-                    local_ctx, sc_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, sc_ctx, channel_ctx, hyper_params], dim=1))
-                else:
-                    local_ctx = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
+                local_ctx = self.local_context[idx](slice_anchor)
+                params_nonanchor = self.entropy_parameters_nonanchor[idx](torch.cat([local_ctx, channel_ctx, hyper_params], dim=1))
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 # split means and scales of nonanchor
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
@@ -707,18 +677,11 @@ class MLIC_our_parallel(MLIC_our):
                 anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
                 # Non-anchor
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                local_ctx_batch = self.local_context[base_idx](anchor_batch)
                 hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, hyper_params_batch], dim=1)
-                    )
-                else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                    torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                )
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
@@ -761,19 +724,12 @@ class MLIC_our_parallel(MLIC_our):
                 anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
                 # Non-anchor
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                local_ctx_batch = self.local_context[base_idx](anchor_batch)
                 channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
                 hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
-                else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                )
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
@@ -906,19 +862,12 @@ class MLIC_our_parallel(MLIC_our):
                 lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
                 anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                local_ctx_batch = self.local_context[base_idx](anchor_batch)
                 channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
                 hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
-                else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                )
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
@@ -975,18 +924,11 @@ class MLIC_our_parallel(MLIC_our):
                 lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
                 anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                local_ctx_batch = self.local_context[base_idx](anchor_batch)
                 hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, hyper_params_batch], dim=1)
-                    )
-                else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                    torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                )
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
@@ -1025,19 +967,12 @@ class MLIC_our_parallel(MLIC_our):
                 lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
                 anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                local_ctx_batch = self.local_context[base_idx](anchor_batch)
                 channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
                 hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
-                else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                )
                 scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
                 scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
                 means_nonanchor = ckbd_nonanchor(means_nonanchor)
