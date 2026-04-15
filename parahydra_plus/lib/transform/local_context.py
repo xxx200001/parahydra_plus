@@ -6,6 +6,18 @@ from torch.nn.init import trunc_normal_
 from parahydra_plus.lib.layers import MLP, build_position_index
 
 
+def _get_valid_num_heads(dim, preferred=2):
+    """返回 <= preferred 且能整除 dim 的最大 num_heads。
+    
+    解决非均匀 slice 导致 dim 不能被 num_heads 整除的崩溃问题。
+    例如 slice_sizes=[27,27,...,26,26,...] 时 dim=27 不能被 num_heads=2 整除。
+    """
+    for n in range(preferred, 0, -1):
+        if dim % n == 0:
+            return n
+    return 1
+
+
 # =============================================================================
 # InterChannelLocalContext: 通道间局部上下文模块
 # =============================================================================
@@ -48,6 +60,7 @@ class InterChannelLocalContext(nn.Module):
         super().__init__()
         self.dim = dim
         self.window_size = window_size
+        num_heads = _get_valid_num_heads(dim, preferred=num_heads)
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = qk_scale or self.head_dim ** -0.5
@@ -255,6 +268,7 @@ class LocalContext(nn.Module):
         self.W = -1
         self.dim = dim
         self.window_size = window_size
+        num_heads = _get_valid_num_heads(dim, preferred=num_heads)
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = qk_scale or self.head_dim ** -0.5
@@ -457,6 +471,7 @@ class Multi_Resolution_LocalContext(nn.Module):
         self.dim = dim
         self.window_sizes = window_size if isinstance(window_size, (list, tuple)) else [window_size]
         self.num_scales = len(self.window_sizes)
+        num_heads = _get_valid_num_heads(dim, preferred=num_heads)
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = qk_scale or self.head_dim ** -0.5
@@ -732,6 +747,7 @@ class SpatialChannelLocalContext(nn.Module):
         self.W = -1
         self.dim = dim
         self.window_size = window_size
+        num_heads = _get_valid_num_heads(dim, preferred=num_heads)
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = qk_scale or self.head_dim ** -0.5
