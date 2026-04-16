@@ -228,7 +228,7 @@ def objective(trial, args):
         "--wandb_project", args.wandb_project,
         "--use_tqdm", "false",
         "--save",
-        "--entropy_model", "MLIC",
+        "--entropy_model", "MLIC_parallel",
         "--local_context", "SpatialChannelLocalContext",
         "--enable_spatial_map", "False",
         "--N", "192", "--M", "320",
