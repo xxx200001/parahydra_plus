@@ -664,18 +664,75 @@ class MLIC_our(CompressionModel):
 
 
 class MLIC_our_parallel(MLIC_our):
+    """
+    支持非均匀切片的并行熵模型。
+
+    核心设计:
+      - 同一 step 内的 slice 共享相同的冻结前驱 (predecessors)
+      - 均匀 step (同一 step 内 slice 大小相同): 走快速批处理路径, 权重共享
+      - 非均匀 step (同一 step 内 slice 大小不同): 逐片处理, 每片用自己的网络
+
+    与父类 MLIC_our 的网络维度差异:
+      - channel_context[i]: in_dim = 并行前驱通道数 (只包含之前所有 step 的 slice)
+      - lrp_anchor[i]:     in_dim = M + 并行前驱通道数 + slice_sizes[i]
+      - lrp_nonanchor[i]:  in_dim = M + 并行前驱通道数 + slice_sizes[i]
+      - entropy_parameters: 无需改变 (维度只依赖 slice_sizes[i])
+    """
 
     def __init__(self, N=192, M=320, slice_sizes=None, context_window=5, act=nn.GELU, **kwargs):
         if slice_sizes is None:
             slice_sizes = [M // 8] * 8
         schedule = build_schedule(len(slice_sizes))
-        for step_indices in schedule:
-            step_sizes = [slice_sizes[i] for i in step_indices]
-            assert all(s == step_sizes[0] for s in step_sizes), \
-                f"并行模式要求同一 step 内的 slice 大小相同，但 step {step_indices} 的 slice_sizes={step_sizes}"
+
+        # 先调父类 __init__ (创建串行维度的网络)
         super().__init__(N=N, M=M, slice_sizes=slice_sizes,
                          context_window=context_window, act=act, **kwargs)
         self.schedule = schedule
+
+        # ── 计算每个 step 的并行前驱通道数 ──────────────────────────────────
+        step_pred_ch = []
+        for step_idx in range(len(schedule)):
+            prev_ch = sum(
+                slice_sizes[j]
+                for s_idx in range(step_idx)
+                for j in schedule[s_idx]
+            )
+            step_pred_ch.append(prev_ch)
+
+        # 建立 slice → step 映射
+        slice_to_step = [0] * len(slice_sizes)
+        for step_idx, indices in enumerate(schedule):
+            for i in indices:
+                slice_to_step[i] = step_idx
+
+        self._step_pred_ch = step_pred_ch
+        self._slice_to_step = slice_to_step
+
+        # ── 用并行维度重建 channel_context / lrp ──────────────────────────
+        # 注意: entropy_parameters 维度只与 slice_sizes[i] 相关, 不依赖前驱数量, 无需重建
+        cc_type = kwargs.get("channel_context") if kwargs else None
+        for i in range(len(slice_sizes)):
+            pred_ch = step_pred_ch[slice_to_step[i]]
+            # channel_context: in_dim = 并行前驱通道数
+            if pred_ch > 0:
+                if cc_type == 'ChannelContext_BiWKV':
+                    self.channel_context[i] = ChannelContext_BiWKV(
+                        in_channel=pred_ch, out_channel=slice_sizes[i]
+                    )
+                else:
+                    self.channel_context[i] = ChannelContext(
+                        in_dim=pred_ch, out_dim=slice_sizes[i]
+                    )
+            else:
+                self.channel_context[i] = None
+
+            # lrp: in_dim = M + 并行前驱通道数 + 当前 slice 通道数
+            self.lrp_anchor[i] = LatentResidualPrediction(
+                in_dim=M + pred_ch + slice_sizes[i], out_dim=slice_sizes[i]
+            )
+            self.lrp_nonanchor[i] = LatentResidualPrediction(
+                in_dim=M + pred_ch + slice_sizes[i], out_dim=slice_sizes[i]
+            )
 
     def forward(self, x):
         self.update_resolutions(x.size(2), x.size(3))
@@ -697,106 +754,198 @@ class MLIC_our_parallel(MLIC_our):
             base_idx = step_indices[0]
             predecessors = list(y_hat_slices)               # ← 冻结前驱
 
-            # K 个 slice cat 到 batch 维
-            y_step_batch = torch.cat([y_slices[i] for i in step_indices], dim=0)  # (K*B, ch, H, W)
-            anchor_batch, nonanchor_batch = ckbd_split(y_step_batch)
+            # 判断同一 step 内的 slice 是否大小一致
+            step_sizes = [self.slice_sizes[i] for i in step_indices]
+            all_same_size = (K == 1) or all(s == step_sizes[0] for s in step_sizes)
 
-            if base_idx == 0:
-                # ═══ Step 0：无 channel context ═══
-                params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+            if all_same_size:
+                # ═══════════════════════════════════════════════════════════
+                # 快速批处理路径 (slice 大小相同, 权重共享 base_idx)
+                # ═══════════════════════════════════════════════════════════
 
-                scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
-                means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
-                anchor_batch = quantize_ste(anchor_batch - means_anchor_batch) + means_anchor_batch
+                # K 个 slice cat 到 batch 维
+                y_step_batch = torch.cat([y_slices[i] for i in step_indices], dim=0)  # (K*B, ch, H, W)
+                anchor_batch, nonanchor_batch = ckbd_split(y_step_batch)
 
-                # LRP anchor
-                prefix_batch = hyper_means.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](
-                    torch.cat([prefix_batch, anchor_batch], dim=1)
-                )
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                if base_idx == 0:
+                    # ─── Step 0：无 channel context ───
+                    params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
 
-                # Non-anchor
-                local_ctx_batch = self.local_context[base_idx](anchor_batch)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                    torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
-                )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                    scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
+                    means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
+                    anchor_batch = quantize_ste(anchor_batch - means_anchor_batch) + means_anchor_batch
 
-                scales_batch = ckbd_merge(scales_anchor_batch, scales_nonanchor)
-                means_batch = ckbd_merge(means_anchor_batch, means_nonanchor)
-                _, y_likelihoods_batch = self.gaussian_conditional(y_step_batch, scales_batch, means_batch)
+                    # LRP anchor
+                    prefix_batch = hyper_means.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](
+                        torch.cat([prefix_batch, anchor_batch], dim=1)
+                    )
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
-                nonanchor_batch = quantize_ste(nonanchor_batch - means_nonanchor) + means_nonanchor
-                y_hat_batch = anchor_batch + nonanchor_batch
+                    # Non-anchor
+                    local_ctx_batch = self.local_context[base_idx](anchor_batch)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                        torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                    )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
 
-                # LRP nonanchor
-                lrp_na_out = self.lrp_nonanchor[base_idx](
-                    torch.cat([prefix_batch, y_hat_batch], dim=1)
-                )
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                    scales_batch = ckbd_merge(scales_anchor_batch, scales_nonanchor)
+                    means_batch = ckbd_merge(means_anchor_batch, means_nonanchor)
+                    _, y_likelihoods_batch = self.gaussian_conditional(y_step_batch, scales_batch, means_batch)
+
+                    nonanchor_batch = quantize_ste(nonanchor_batch - means_nonanchor) + means_nonanchor
+                    y_hat_batch = anchor_batch + nonanchor_batch
+
+                    # LRP nonanchor
+                    lrp_na_out = self.lrp_nonanchor[base_idx](
+                        torch.cat([prefix_batch, y_hat_batch], dim=1)
+                    )
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
+                else:
+                    # ─── Step > 0：有 channel context ───
+                    prev_cat = torch.cat(predecessors, dim=1)
+                    channel_ctx = self.channel_context[base_idx](prev_cat)  # 只算一次
+
+                    params_anchor = self.entropy_parameters_anchor[base_idx](
+                        torch.cat([channel_ctx, hyper_params], dim=1)
+                    )
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
+
+                    scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
+                    means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
+                    anchor_batch = quantize_ste(anchor_batch - means_anchor_batch) + means_anchor_batch
+
+                    # LRP anchor
+                    prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                    prefix_batch = prefix.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](
+                        torch.cat([prefix_batch, anchor_batch], dim=1)
+                    )
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+
+                    # Non-anchor
+                    local_ctx_batch = self.local_context[base_idx](anchor_batch)
+                    channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                    )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                    scales_batch = ckbd_merge(scales_anchor_batch, scales_nonanchor)
+                    means_batch = ckbd_merge(means_anchor_batch, means_nonanchor)
+                    _, y_likelihoods_batch = self.gaussian_conditional(y_step_batch, scales_batch, means_batch)
+
+                    nonanchor_batch = quantize_ste(nonanchor_batch - means_nonanchor) + means_nonanchor
+                    y_hat_batch = anchor_batch + nonanchor_batch
+
+                    # LRP nonanchor
+                    lrp_na_out = self.lrp_nonanchor[base_idx](
+                        torch.cat([prefix_batch, y_hat_batch], dim=1)
+                    )
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
+                # 拆回 K 个 slice
+                y_hat_parts = y_hat_batch.chunk(K, dim=0)
+                y_likelihoods_parts = y_likelihoods_batch.chunk(K, dim=0)
+                for part in y_hat_parts:
+                    y_hat_slices.append(part)
+                for part in y_likelihoods_parts:
+                    y_likelihoods.append(part)
 
             else:
-                # ═══ Step > 0：有 channel context ═══
-                prev_cat = torch.cat(predecessors, dim=1)
-                channel_ctx = self.channel_context[base_idx](prev_cat)  # 只算一次
+                # ═══════════════════════════════════════════════════════════
+                # 逐片处理路径 (非均匀切片, 每片用自己的网络, 共享冻结前驱)
+                # ═══════════════════════════════════════════════════════════
+                for idx in step_indices:
+                    y_slice = y_slices[idx]
+                    slice_anchor, slice_nonanchor = ckbd_split(y_slice)
 
-                params_anchor = self.entropy_parameters_anchor[base_idx](
-                    torch.cat([channel_ctx, hyper_params], dim=1)
-                )
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+                    if len(predecessors) == 0:
+                        # ─── 无 channel context (第一个 step) ───
+                        params_anchor = self.entropy_parameters_anchor[idx](hyper_params)
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
+                        slice_anchor = quantize_ste(slice_anchor - means_anchor) + means_anchor
 
-                scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
-                means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
-                anchor_batch = quantize_ste(anchor_batch - means_anchor_batch) + means_anchor_batch
+                        lrp_anchor = self.lrp_anchor[idx](
+                            torch.cat([hyper_means] + [slice_anchor], dim=1)
+                        )
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
 
-                # LRP anchor
-                prefix = torch.cat([hyper_means] + predecessors, dim=1)
-                prefix_batch = prefix.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](
-                    torch.cat([prefix_batch, anchor_batch], dim=1)
-                )
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
 
-                # Non-anchor
-                local_ctx_batch = self.local_context[base_idx](anchor_batch)
-                channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                        scales_slice = ckbd_merge(scales_anchor, scales_nonanchor)
+                        means_slice = ckbd_merge(means_anchor, means_nonanchor)
+                        _, y_slice_likelihoods = self.gaussian_conditional(y_slice, scales_slice, means_slice)
 
-                scales_batch = ckbd_merge(scales_anchor_batch, scales_nonanchor)
-                means_batch = ckbd_merge(means_anchor_batch, means_nonanchor)
-                _, y_likelihoods_batch = self.gaussian_conditional(y_step_batch, scales_batch, means_batch)
+                        slice_nonanchor = quantize_ste(slice_nonanchor - means_nonanchor) + means_nonanchor
+                        y_hat_slice = slice_anchor + slice_nonanchor
 
-                nonanchor_batch = quantize_ste(nonanchor_batch - means_nonanchor) + means_nonanchor
-                y_hat_batch = anchor_batch + nonanchor_batch
+                        lrp_nonanchor = self.lrp_nonanchor[idx](
+                            torch.cat([hyper_means] + [y_hat_slice], dim=1)
+                        )
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
 
-                # LRP nonanchor
-                lrp_na_out = self.lrp_nonanchor[base_idx](
-                    torch.cat([prefix_batch, y_hat_batch], dim=1)
-                )
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                    else:
+                        # ─── 有 channel context (使用冻结前驱 predecessors) ───
+                        prev_cat = torch.cat(predecessors, dim=1)
+                        channel_ctx = self.channel_context[idx](prev_cat)
 
-            # 拆回 K 个 slice
-            y_hat_parts = y_hat_batch.chunk(K, dim=0)
-            y_likelihoods_parts = y_likelihoods_batch.chunk(K, dim=0)
-            for part in y_hat_parts:
-                y_hat_slices.append(part)
-            for part in y_likelihoods_parts:
-                y_likelihoods.append(part)
+                        params_anchor = self.entropy_parameters_anchor[idx](
+                            torch.cat([channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
+                        slice_anchor = quantize_ste(slice_anchor - means_anchor) + means_anchor
+
+                        prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                        lrp_anchor = self.lrp_anchor[idx](
+                            torch.cat([prefix, slice_anchor], dim=1)
+                        )
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
+
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                        scales_slice = ckbd_merge(scales_anchor, scales_nonanchor)
+                        means_slice = ckbd_merge(means_anchor, means_nonanchor)
+                        _, y_slice_likelihoods = self.gaussian_conditional(y_slice, scales_slice, means_slice)
+
+                        slice_nonanchor = quantize_ste(slice_nonanchor - means_nonanchor) + means_nonanchor
+                        y_hat_slice = slice_anchor + slice_nonanchor
+
+                        lrp_nonanchor = self.lrp_nonanchor[idx](
+                            torch.cat([prefix, y_hat_slice], dim=1)
+                        )
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+
+                    y_hat_slices.append(y_hat_slice)
+                    y_likelihoods.append(y_slice_likelihoods)
 
         y_hat = torch.cat(y_hat_slices, dim=1)
         y_likelihoods = torch.cat(y_likelihoods, dim=1)
@@ -819,118 +968,179 @@ class MLIC_our_parallel(MLIC_our):
             base_idx = step_indices[0]
             predecessors = list(y_hat_slices)
 
-            y_step_batch = torch.cat([y_slices[i] for i in step_indices], dim=0)
-            anchor_batch, nonanchor_batch = ckbd_split(y_step_batch)
+            step_sizes = [self.slice_sizes[i] for i in step_indices]
+            all_same_size = (K == 1) or all(s == step_sizes[0] for s in step_sizes)
 
-            if base_idx == 0:
-                params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+            if all_same_size:
+                # ═══ 快速批处理路径 ═══
+                y_step_batch = torch.cat([y_slices[i] for i in step_indices], dim=0)
+                anchor_batch, nonanchor_batch = ckbd_split(y_step_batch)
 
-                scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
-                means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
+                if base_idx == 0:
+                    params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
 
-                # 逐 slice 压缩 anchor（码流顺序）
-                anchor_parts = anchor_batch.chunk(K, dim=0)
-                sa_parts = scales_anchor_batch.chunk(K, dim=0)
-                ma_parts = means_anchor_batch.chunk(K, dim=0)
-                anchor_hat_list = []
-                for k in range(K):
-                    ah = compress_anchor(self.gaussian_conditional, anchor_parts[k], sa_parts[k], ma_parts[k], symbols_list, indexes_list)
-                    anchor_hat_list.append(ah)
-                anchor_batch = torch.cat(anchor_hat_list, dim=0)
+                    scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
+                    means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
 
-                # LRP anchor (batch)
-                prefix_batch = hyper_means.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                    anchor_parts = anchor_batch.chunk(K, dim=0)
+                    sa_parts = scales_anchor_batch.chunk(K, dim=0)
+                    ma_parts = means_anchor_batch.chunk(K, dim=0)
+                    anchor_hat_list = []
+                    for k in range(K):
+                        ah = compress_anchor(self.gaussian_conditional, anchor_parts[k], sa_parts[k], ma_parts[k], symbols_list, indexes_list)
+                        anchor_hat_list.append(ah)
+                    anchor_batch = torch.cat(anchor_hat_list, dim=0)
 
-                # Non-anchor
-                local_ctx_raw = self.local_context[base_idx](anchor_batch)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                if self.sc_concat_mode:
-                    local_ctx_batch, sc_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, sc_ctx_batch, hyper_params_batch], dim=1)
-                    )
+                    prefix_batch = hyper_means.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+
+                    local_ctx_raw = self.local_context[base_idx](anchor_batch)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    if self.sc_concat_mode:
+                        local_ctx_batch, sc_ctx_batch = local_ctx_raw
+                        params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                            torch.cat([local_ctx_batch, sc_ctx_batch, hyper_params_batch], dim=1)
+                        )
+                    else:
+                        local_ctx_batch = local_ctx_raw
+                        params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                            torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                        )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                    na_parts = nonanchor_batch.chunk(K, dim=0)
+                    sna_parts = scales_nonanchor.chunk(K, dim=0)
+                    mna_parts = means_nonanchor.chunk(K, dim=0)
+                    na_hat_list = []
+                    for k in range(K):
+                        nah = compress_nonanchor(self.gaussian_conditional, na_parts[k], sna_parts[k], mna_parts[k], symbols_list, indexes_list)
+                        na_hat_list.append(nah)
+                    nonanchor_batch = torch.cat(na_hat_list, dim=0)
+
+                    y_hat_batch = anchor_batch + nonanchor_batch
+                    lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
                 else:
-                    local_ctx_batch = local_ctx_raw
-                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                        torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                    prev_cat = torch.cat(predecessors, dim=1)
+                    channel_ctx = self.channel_context[base_idx](prev_cat)
+
+                    params_anchor = self.entropy_parameters_anchor[base_idx](
+                        torch.cat([channel_ctx, hyper_params], dim=1)
                     )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
 
-                # 逐 slice 压缩 nonanchor
-                na_parts = nonanchor_batch.chunk(K, dim=0)
-                sna_parts = scales_nonanchor.chunk(K, dim=0)
-                mna_parts = means_nonanchor.chunk(K, dim=0)
-                na_hat_list = []
-                for k in range(K):
-                    nah = compress_nonanchor(self.gaussian_conditional, na_parts[k], sna_parts[k], mna_parts[k], symbols_list, indexes_list)
-                    na_hat_list.append(nah)
-                nonanchor_batch = torch.cat(na_hat_list, dim=0)
+                    scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
+                    means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
 
-                y_hat_batch = anchor_batch + nonanchor_batch
-                lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                    anchor_parts = anchor_batch.chunk(K, dim=0)
+                    sa_parts = scales_anchor_batch.chunk(K, dim=0)
+                    ma_parts = means_anchor_batch.chunk(K, dim=0)
+                    anchor_hat_list = []
+                    for k in range(K):
+                        ah = compress_anchor(self.gaussian_conditional, anchor_parts[k], sa_parts[k], ma_parts[k], symbols_list, indexes_list)
+                        anchor_hat_list.append(ah)
+                    anchor_batch = torch.cat(anchor_hat_list, dim=0)
+
+                    prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                    prefix_batch = prefix.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+
+                    local_ctx_batch = self.local_context[base_idx](anchor_batch)
+                    channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                    )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                    na_parts = nonanchor_batch.chunk(K, dim=0)
+                    sna_parts = scales_nonanchor.chunk(K, dim=0)
+                    mna_parts = means_nonanchor.chunk(K, dim=0)
+                    na_hat_list = []
+                    for k in range(K):
+                        nah = compress_nonanchor(self.gaussian_conditional, na_parts[k], sna_parts[k], mna_parts[k], symbols_list, indexes_list)
+                        na_hat_list.append(nah)
+                    nonanchor_batch = torch.cat(na_hat_list, dim=0)
+
+                    y_hat_batch = anchor_batch + nonanchor_batch
+                    lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
+                y_hat_parts = y_hat_batch.chunk(K, dim=0)
+                for part in y_hat_parts:
+                    y_hat_slices.append(part)
 
             else:
-                prev_cat = torch.cat(predecessors, dim=1)
-                channel_ctx = self.channel_context[base_idx](prev_cat)
+                # ═══ 逐片处理路径 (非均匀切片) ═══
+                for idx in step_indices:
+                    y_slice = y_slices[idx]
+                    slice_anchor, slice_nonanchor = ckbd_split(y_slice)
 
-                params_anchor = self.entropy_parameters_anchor[base_idx](
-                    torch.cat([channel_ctx, hyper_params], dim=1)
-                )
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+                    if len(predecessors) == 0:
+                        params_anchor = self.entropy_parameters_anchor[idx](hyper_params)
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
 
-                scales_anchor_batch = scales_anchor.repeat(K, 1, 1, 1)
-                means_anchor_batch = means_anchor.repeat(K, 1, 1, 1)
+                        slice_anchor = compress_anchor(self.gaussian_conditional, slice_anchor, scales_anchor, means_anchor, symbols_list, indexes_list)
+                        lrp_anchor = self.lrp_anchor[idx](torch.cat([hyper_means, slice_anchor], dim=1))
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
 
-                anchor_parts = anchor_batch.chunk(K, dim=0)
-                sa_parts = scales_anchor_batch.chunk(K, dim=0)
-                ma_parts = means_anchor_batch.chunk(K, dim=0)
-                anchor_hat_list = []
-                for k in range(K):
-                    ah = compress_anchor(self.gaussian_conditional, anchor_parts[k], sa_parts[k], ma_parts[k], symbols_list, indexes_list)
-                    anchor_hat_list.append(ah)
-                anchor_batch = torch.cat(anchor_hat_list, dim=0)
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
 
-                prefix = torch.cat([hyper_means] + predecessors, dim=1)
-                prefix_batch = prefix.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                        slice_nonanchor = compress_nonanchor(self.gaussian_conditional, slice_nonanchor, scales_nonanchor, means_nonanchor, symbols_list, indexes_list)
+                        y_hat_slice = slice_anchor + slice_nonanchor
+                        lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat([hyper_means, y_hat_slice], dim=1))
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
 
-                local_ctx_batch = self.local_context[base_idx](anchor_batch)
-                channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                    else:
+                        prev_cat = torch.cat(predecessors, dim=1)
+                        channel_ctx = self.channel_context[idx](prev_cat)
 
-                na_parts = nonanchor_batch.chunk(K, dim=0)
-                sna_parts = scales_nonanchor.chunk(K, dim=0)
-                mna_parts = means_nonanchor.chunk(K, dim=0)
-                na_hat_list = []
-                for k in range(K):
-                    nah = compress_nonanchor(self.gaussian_conditional, na_parts[k], sna_parts[k], mna_parts[k], symbols_list, indexes_list)
-                    na_hat_list.append(nah)
-                nonanchor_batch = torch.cat(na_hat_list, dim=0)
+                        params_anchor = self.entropy_parameters_anchor[idx](
+                            torch.cat([channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
 
-                y_hat_batch = anchor_batch + nonanchor_batch
-                lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                        slice_anchor = compress_anchor(self.gaussian_conditional, slice_anchor, scales_anchor, means_anchor, symbols_list, indexes_list)
+                        prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                        lrp_anchor = self.lrp_anchor[idx](torch.cat([prefix, slice_anchor], dim=1))
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
 
-            y_hat_parts = y_hat_batch.chunk(K, dim=0)
-            for part in y_hat_parts:
-                y_hat_slices.append(part)
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                        slice_nonanchor = compress_nonanchor(self.gaussian_conditional, slice_nonanchor, scales_nonanchor, means_nonanchor, symbols_list, indexes_list)
+                        y_hat_slice = slice_anchor + slice_nonanchor
+                        lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat([prefix, y_hat_slice], dim=1))
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+
+                    y_hat_slices.append(y_hat_slice)
 
         encoder.encode_with_indexes(symbols_list, indexes_list, cdf, cdf_lengths, offsets)
         return encoder.flush()
@@ -950,90 +1160,152 @@ class MLIC_our_parallel(MLIC_our):
             base_idx = step_indices[0]
             predecessors = list(y_hat_slices)
 
-            if base_idx == 0:
-                params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+            step_sizes = [self.slice_sizes[i] for i in step_indices]
+            all_same_size = (K == 1) or all(s == step_sizes[0] for s in step_sizes)
 
-                # 逐 slice 解压 anchor
-                anchor_hat_list = []
-                for k in range(K):
-                    ah = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
-                    anchor_hat_list.append(ah)
-                anchor_batch = torch.cat(anchor_hat_list, dim=0)
+            if all_same_size:
+                # ═══ 快速批处理路径 ═══
+                if base_idx == 0:
+                    params_anchor = self.entropy_parameters_anchor[base_idx](hyper_params)
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
 
-                prefix_batch = hyper_means.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                    anchor_hat_list = []
+                    for k in range(K):
+                        ah = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
+                        anchor_hat_list.append(ah)
+                    anchor_batch = torch.cat(anchor_hat_list, dim=0)
 
-                local_ctx_batch = self.local_context[base_idx](anchor_batch)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                    torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
-                )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                    prefix_batch = hyper_means.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
 
-                sna_parts = scales_nonanchor.chunk(K, dim=0)
-                mna_parts = means_nonanchor.chunk(K, dim=0)
-                na_hat_list = []
-                for k in range(K):
-                    nah = decompress_nonanchor(self.gaussian_conditional, sna_parts[k], mna_parts[k], decoder, cdf, cdf_lengths, offsets)
-                    na_hat_list.append(nah)
-                nonanchor_batch = torch.cat(na_hat_list, dim=0)
+                    local_ctx_batch = self.local_context[base_idx](anchor_batch)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                        torch.cat([local_ctx_batch, hyper_params_batch], dim=1)
+                    )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
 
-                y_hat_batch = anchor_batch + nonanchor_batch
-                lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                    sna_parts = scales_nonanchor.chunk(K, dim=0)
+                    mna_parts = means_nonanchor.chunk(K, dim=0)
+                    na_hat_list = []
+                    for k in range(K):
+                        nah = decompress_nonanchor(self.gaussian_conditional, sna_parts[k], mna_parts[k], decoder, cdf, cdf_lengths, offsets)
+                        na_hat_list.append(nah)
+                    nonanchor_batch = torch.cat(na_hat_list, dim=0)
+
+                    y_hat_batch = anchor_batch + nonanchor_batch
+                    lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
+                else:
+                    prev_cat = torch.cat(predecessors, dim=1)
+                    channel_ctx = self.channel_context[base_idx](prev_cat)
+
+                    params_anchor = self.entropy_parameters_anchor[base_idx](
+                        torch.cat([channel_ctx, hyper_params], dim=1)
+                    )
+                    scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                    scales_anchor = ckbd_anchor(scales_anchor)
+                    means_anchor = ckbd_anchor(means_anchor)
+
+                    anchor_hat_list = []
+                    for k in range(K):
+                        ah = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
+                        anchor_hat_list.append(ah)
+                    anchor_batch = torch.cat(anchor_hat_list, dim=0)
+
+                    prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                    prefix_batch = prefix.repeat(K, 1, 1, 1)
+                    lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
+                    anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+
+                    local_ctx_batch = self.local_context[base_idx](anchor_batch)
+                    channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
+                    hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
+                    params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
+                        torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
+                    )
+                    scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                    scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                    means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                    sna_parts = scales_nonanchor.chunk(K, dim=0)
+                    mna_parts = means_nonanchor.chunk(K, dim=0)
+                    na_hat_list = []
+                    for k in range(K):
+                        nah = decompress_nonanchor(self.gaussian_conditional, sna_parts[k], mna_parts[k], decoder, cdf, cdf_lengths, offsets)
+                        na_hat_list.append(nah)
+                    nonanchor_batch = torch.cat(na_hat_list, dim=0)
+
+                    y_hat_batch = anchor_batch + nonanchor_batch
+                    lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
+                    y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+
+                y_hat_parts = y_hat_batch.chunk(K, dim=0)
+                for part in y_hat_parts:
+                    y_hat_slices.append(part)
 
             else:
-                prev_cat = torch.cat(predecessors, dim=1)
-                channel_ctx = self.channel_context[base_idx](prev_cat)
+                # ═══ 逐片处理路径 (非均匀切片) ═══
+                for idx in step_indices:
+                    if len(predecessors) == 0:
+                        params_anchor = self.entropy_parameters_anchor[idx](hyper_params)
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
 
-                params_anchor = self.entropy_parameters_anchor[base_idx](
-                    torch.cat([channel_ctx, hyper_params], dim=1)
-                )
-                scales_anchor, means_anchor = params_anchor.chunk(2, 1)
-                scales_anchor = ckbd_anchor(scales_anchor)
-                means_anchor = ckbd_anchor(means_anchor)
+                        slice_anchor = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
+                        lrp_anchor = self.lrp_anchor[idx](torch.cat([hyper_means, slice_anchor], dim=1))
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
 
-                anchor_hat_list = []
-                for k in range(K):
-                    ah = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
-                    anchor_hat_list.append(ah)
-                anchor_batch = torch.cat(anchor_hat_list, dim=0)
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
 
-                prefix = torch.cat([hyper_means] + predecessors, dim=1)
-                prefix_batch = prefix.repeat(K, 1, 1, 1)
-                lrp_anchor_out = self.lrp_anchor[base_idx](torch.cat([prefix_batch, anchor_batch], dim=1))
-                anchor_batch = anchor_batch + ckbd_anchor(lrp_anchor_out)
+                        slice_nonanchor = decompress_nonanchor(self.gaussian_conditional, scales_nonanchor, means_nonanchor, decoder, cdf, cdf_lengths, offsets)
+                        y_hat_slice = slice_anchor + slice_nonanchor
+                        lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat([hyper_means, y_hat_slice], dim=1))
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
 
-                local_ctx_batch = self.local_context[base_idx](anchor_batch)
-                channel_ctx_batch = channel_ctx.repeat(K, 1, 1, 1)
-                hyper_params_batch = hyper_params.repeat(K, 1, 1, 1)
-                params_nonanchor = self.entropy_parameters_nonanchor[base_idx](
-                    torch.cat([local_ctx_batch, channel_ctx_batch, hyper_params_batch], dim=1)
-                )
-                scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
-                scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
-                means_nonanchor = ckbd_nonanchor(means_nonanchor)
+                    else:
+                        prev_cat = torch.cat(predecessors, dim=1)
+                        channel_ctx = self.channel_context[idx](prev_cat)
 
-                sna_parts = scales_nonanchor.chunk(K, dim=0)
-                mna_parts = means_nonanchor.chunk(K, dim=0)
-                na_hat_list = []
-                for k in range(K):
-                    nah = decompress_nonanchor(self.gaussian_conditional, sna_parts[k], mna_parts[k], decoder, cdf, cdf_lengths, offsets)
-                    na_hat_list.append(nah)
-                nonanchor_batch = torch.cat(na_hat_list, dim=0)
+                        params_anchor = self.entropy_parameters_anchor[idx](
+                            torch.cat([channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_anchor, means_anchor = params_anchor.chunk(2, 1)
+                        scales_anchor = ckbd_anchor(scales_anchor)
+                        means_anchor = ckbd_anchor(means_anchor)
 
-                y_hat_batch = anchor_batch + nonanchor_batch
-                lrp_na_out = self.lrp_nonanchor[base_idx](torch.cat([prefix_batch, y_hat_batch], dim=1))
-                y_hat_batch = y_hat_batch + ckbd_nonanchor(lrp_na_out)
+                        slice_anchor = decompress_anchor(self.gaussian_conditional, scales_anchor, means_anchor, decoder, cdf, cdf_lengths, offsets)
+                        prefix = torch.cat([hyper_means] + predecessors, dim=1)
+                        lrp_anchor = self.lrp_anchor[idx](torch.cat([prefix, slice_anchor], dim=1))
+                        slice_anchor = slice_anchor + ckbd_anchor(lrp_anchor)
 
-            y_hat_parts = y_hat_batch.chunk(K, dim=0)
-            for part in y_hat_parts:
-                y_hat_slices.append(part)
+                        local_ctx = self.local_context[idx](slice_anchor)
+                        params_nonanchor = self.entropy_parameters_nonanchor[idx](
+                            torch.cat([local_ctx, channel_ctx, hyper_params], dim=1)
+                        )
+                        scales_nonanchor, means_nonanchor = params_nonanchor.chunk(2, 1)
+                        scales_nonanchor = ckbd_nonanchor(scales_nonanchor)
+                        means_nonanchor = ckbd_nonanchor(means_nonanchor)
+
+                        slice_nonanchor = decompress_nonanchor(self.gaussian_conditional, scales_nonanchor, means_nonanchor, decoder, cdf, cdf_lengths, offsets)
+                        y_hat_slice = slice_anchor + slice_nonanchor
+                        lrp_nonanchor = self.lrp_nonanchor[idx](torch.cat([prefix, y_hat_slice], dim=1))
+                        y_hat_slice = y_hat_slice + ckbd_nonanchor(lrp_nonanchor)
+
+                    y_hat_slices.append(y_hat_slice)
 
         return torch.cat(y_hat_slices, dim=1)
+
