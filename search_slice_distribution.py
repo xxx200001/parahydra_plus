@@ -214,7 +214,7 @@ def objective(trial, args):
         "--data_name", "wildtrack",
         "--test_batch_size", "1",
         "--user_name", "zht",
-        "--learning_rate", "1e-4",
+        "--learning_rate", "5e-4",
         "--con_decay_epoch", str(args.con_decay_epoch),
         "--lr_decay_factor", "0.5",
         "--warmup_steps", str(args.warmup_steps),
@@ -313,7 +313,7 @@ def main():
                         default="20260416_SliceSearch")
     parser.add_argument("--epochs", type=int, default=1200)
     parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--warmup_steps", type=int, default=600)
+    parser.add_argument("--warmup_steps", type=int, default=120)
     parser.add_argument("--con_decay_epoch", type=int, default=300)
     parser.add_argument("--eval_epoch", type=int, default=800)
     parser.add_argument("--delete_model_after", action="store_true",
