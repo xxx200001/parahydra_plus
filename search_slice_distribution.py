@@ -314,7 +314,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=1200)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--warmup_steps", type=int, default=120)
-    parser.add_argument("--con_decay_epoch", type=int, default=300)
+    parser.add_argument("--con_decay_epoch", type=int, default=540)
     parser.add_argument("--eval_epoch", type=int, default=800)
     parser.add_argument("--delete_model_after", action="store_true",
                         help="搜索完成后删除模型文件以节省空间")
