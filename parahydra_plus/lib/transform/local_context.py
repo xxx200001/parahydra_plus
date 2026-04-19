@@ -777,12 +777,12 @@ class SpatialChannelLocalContext(nn.Module):
         self.softmax_ch = nn.Softmax(dim=-1)
 
         # ── Channel QKV 投影 ────────────────────────────────────────────────────
-        # 使用 1×1 卷积对通道维做 Q/K/V 投影，保持空间位置的平移等变性
-        # 输入 (B*L, C, w²): C 为通道数，w² 为序列长度
-        # Conv1d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
-        self.ch_q_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
-        self.ch_k_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
-        self.ch_v_proj = nn.Conv1d(dim, dim, kernel_size=1, bias=False)
+        # 使用 1×1 Conv2d 对通道维做 Q/K/V 投影
+        # 输入 (B*L, C, w, w): 直接在 2D 窗口上操作，保留空间结构
+        # Conv2d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
+        self.ch_q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.ch_k_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.ch_v_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
 
         # ── Spatial 映射层（可选）─────────────────────────────────────────────
         # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
@@ -952,18 +952,24 @@ class SpatialChannelLocalContext(nn.Module):
         # ══════════════════════════════════════════════════════════════════════
         # Step 4: Channel Attention (窗口内, 在 spatial 输出上)
         # ══════════════════════════════════════════════════════════════════════
-        # 将 spatial 输出展平空间维: (B*L, C, w, w) → (B*L, C, w²)
-        spatial_flat = spatial_out.reshape(B * L, C, w2)
+        # spatial_out 已经是 (B*L, C, w, w) 形状
 
         # 可选的 spatial 映射层: 对每个窗口的 w² 维向量做 w²→w² 线性映射
         if self.enable_spatial_map:
+            spatial_flat = spatial_out.reshape(B * L, C, w2)
             spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
+            spatial_out = spatial_flat.reshape(B * L, C, w, w)
 
-        # Channel attention: 将 C 个通道视为 token，每个 token 是 w² 维向量
-        # 使用 1×1 卷积对通道维做 Q/K/V 投影（在每个空间位置混合通道特征）
-        ch_q = self.ch_q_proj(spatial_flat)  # (B*L, C, w²)
-        ch_k = self.ch_k_proj(spatial_flat)  # (B*L, C, w²)
-        ch_v = self.ch_v_proj(spatial_flat)  # (B*L, C, w²)
+        # Channel QKV: Conv2d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
+        # 输入 (B*L, C, w, w) → 输出 (B*L, C, w, w)
+        ch_q = self.ch_q_proj(spatial_out)  # (B*L, C, w, w)
+        ch_k = self.ch_k_proj(spatial_out)  # (B*L, C, w, w)
+        ch_v = self.ch_v_proj(spatial_out)  # (B*L, C, w, w)
+
+        # 展平空间维用于 attention 矩阵乘法: (B*L, C, w, w) → (B*L, C, w²)
+        ch_q = ch_q.reshape(B * L, C, w2)
+        ch_k = ch_k.reshape(B * L, C, w2)
+        ch_v = ch_v.reshape(B * L, C, w2)
 
         # A^(ch) = softmax(Q @ K^T / sqrt(w²)), shape (B*L, C, C)
         # 含义: 通道 i 和通道 j 在当前局部窗口内的空间响应相关性
