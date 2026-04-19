@@ -771,28 +771,18 @@ class SpatialChannelLocalContext(nn.Module):
         self.attn_mask = None
 
         # ── Channel Attention 组件（新增）─────────────────────────────────────
-        # Channel token 定义: 每个通道的 w×w 窗口展平为 w² 维向量
-        # 先升维到 d_c = 2*w² + GELU，赋予 token 更丰富的语义，再在 d_c 空间做 QKV
-        w2 = window_size * window_size
-        self.ch_token_dim = w2 * 2  # d_c = 2*w² (升维系数 2)
-
-        # Token Embedding: w² → d_c (升维 + 非线性)
-        self.ch_token_embed = nn.Sequential(
-            nn.Linear(w2, self.ch_token_dim),
-            nn.GELU()
-        )
-
-        # 在升维后的 d_c 维空间中做 Q/K/V 投影
-        self.ch_q_proj = nn.Linear(self.ch_token_dim, self.ch_token_dim, bias=False)
-        self.ch_k_proj = nn.Linear(self.ch_token_dim, self.ch_token_dim, bias=False)
-        self.ch_v_proj = nn.Linear(self.ch_token_dim, self.ch_token_dim, bias=False)
-
-        # Token Projection: d_c → w² (降维回去用于空间重构)
-        self.ch_token_proj = nn.Linear(self.ch_token_dim, w2)
-
-        # channel attention 的缩放因子: 1/sqrt(d_c)
-        self.ch_scale = self.ch_token_dim ** -0.5
+        # channel attention 的缩放因子: 1/sqrt(w²)
+        # 因为 channel token 的维度是 w²，所以用 w² 做缩放
+        self.ch_scale = (window_size * window_size) ** -0.5
         self.softmax_ch = nn.Softmax(dim=-1)
+
+        # ── Channel QKV 投影 ────────────────────────────────────────────────────
+        # 使用 1×1 Conv2d 对通道维做 Q/K/V 投影
+        # 输入 (B*L, C, w, w): 直接在 2D 窗口上操作，保留空间结构
+        # Conv2d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
+        self.ch_q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.ch_k_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.ch_v_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
 
         # ── Spatial 映射层（可选）─────────────────────────────────────────────
         # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
@@ -962,7 +952,7 @@ class SpatialChannelLocalContext(nn.Module):
         # ══════════════════════════════════════════════════════════════════════
         # Step 4: Channel Attention (窗口内, 在 spatial 输出上)
         # ══════════════════════════════════════════════════════════════════════
-        # spatial_out: (B*L, C, w, w)
+        # spatial_out 已经是 (B*L, C, w, w) 形状
 
         # 可选的 spatial 映射层: 对每个窗口的 w² 维向量做 w²→w² 线性映射
         if self.enable_spatial_map:
@@ -970,29 +960,27 @@ class SpatialChannelLocalContext(nn.Module):
             spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
             spatial_out = spatial_flat.reshape(B * L, C, w, w)
 
-        # 展平空间维: (B*L, C, w, w) → (B*L, C, w²)
-        spatial_flat = spatial_out.reshape(B * L, C, w2)
+        # Channel QKV: Conv2d(C, C, 1) 在每个空间位置对 C 维通道向量做线性映射
+        # 输入 (B*L, C, w, w) → 输出 (B*L, C, w, w)
+        ch_q = self.ch_q_proj(spatial_out)  # (B*L, C, w, w)
+        ch_k = self.ch_k_proj(spatial_out)  # (B*L, C, w, w)
+        ch_v = self.ch_v_proj(spatial_out)  # (B*L, C, w, w)
 
-        # Token Embedding: w² → d_c (升维 + GELU 非线性，赋予更丰富的语义)
-        ch_tokens = self.ch_token_embed(spatial_flat)  # (B*L, C, d_c)
+        # 展平空间维用于 attention 矩阵乘法: (B*L, C, w, w) → (B*L, C, w²)
+        ch_q = ch_q.reshape(B * L, C, w2)
+        ch_k = ch_k.reshape(B * L, C, w2)
+        ch_v = ch_v.reshape(B * L, C, w2)
 
-        # 在 d_c 维空间做 Q/K/V 投影
-        ch_q = self.ch_q_proj(ch_tokens)  # (B*L, C, d_c)
-        ch_k = self.ch_k_proj(ch_tokens)  # (B*L, C, d_c)
-        ch_v = self.ch_v_proj(ch_tokens)  # (B*L, C, d_c)
-
-        # A^(ch) = softmax(Q @ K^T / sqrt(d_c)), shape (B*L, C, C)
-        # 含义: 通道 i 和通道 j 在当前局部窗口内的语义响应相关性
+        # A^(ch) = softmax(Q @ K^T / sqrt(w²)), shape (B*L, C, C)
+        # 含义: 通道 i 和通道 j 在当前局部窗口内的空间响应相关性
         ch_attn = torch.bmm(
             ch_q, ch_k.transpose(1, 2)
         ) * self.ch_scale  # (B*L, C, C)
         ch_attn = self.softmax_ch(ch_attn)
 
-        # 聚合: Y^(ch) = A^(ch) @ V, shape (B*L, C, d_c)
-        ch_out_emb = torch.bmm(ch_attn, ch_v)  # (B*L, C, d_c)
-
-        # Token Projection: d_c → w² (降维回空间维度)
-        ch_out = self.ch_token_proj(ch_out_emb)  # (B*L, C, w²)
+        # 聚合: Y^(ch) = A^(ch) @ V, shape (B*L, C, w²)
+        # 每个通道的窗口特征被其他通道的窗口特征加权聚合
+        ch_out = torch.bmm(ch_attn, ch_v)  # (B*L, C, w²)
 
         # 恢复窗口形状: (B*L, C, w²) → (B*L, C, w, w)
         ch_out = ch_out.reshape(B * L, C, w, w)
