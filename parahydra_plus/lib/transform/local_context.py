@@ -728,7 +728,6 @@ class SpatialChannelLocalContext(nn.Module):
                  num_heads=2,
                  qkv_bias=True,
                  qk_scale=None,
-                 enable_spatial_map=False,
                  sc_concat_mode=False
                  ) -> None:
         """
@@ -958,17 +957,6 @@ class SpatialChannelLocalContext(nn.Module):
             0, 3, 1, 2
         ).contiguous()
         # spatial_out: (B*L, C, w, w) — 窗口级 spatial 输出
-
-        # ══════════════════════════════════════════════════════════════════════
-        # Step 4: Channel Attention (窗口内, 在 spatial 输出上)
-        # ══════════════════════════════════════════════════════════════════════
-        # spatial_out 已经是 (B*L, C, w, w) 形状
-
-        # 可选的 spatial 映射层: 对每个窗口的 w² 维向量做 w²→w² 线性映射
-        if self.enable_spatial_map:
-            spatial_flat = spatial_out.reshape(B * L, C, w2)
-            spatial_flat = self.spatial_map(spatial_flat)  # (B*L, C, w²) → (B*L, C, w²)
-            spatial_out = spatial_flat.reshape(B * L, C, w, w)
 
         # ── Step 4b: Conv2d Embedding 升维 ────────────────────────────────────
         # (B*L, C, w, w) → Conv2d(C, C*4, 1) + BN → (B*L, C*4, w, w)
