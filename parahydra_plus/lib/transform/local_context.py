@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.init import trunc_normal_
+from torch.utils.checkpoint import checkpoint as ckpt_fn
 #from einops import rearrange
 from parahydra_plus.lib.layers import MLP, build_position_index
 
@@ -804,15 +805,15 @@ class SpatialChannelLocalContext(nn.Module):
             self.ch_scale = d_embed ** -0.5
 
         else:
-            # ── Conv Embedding: Dilated Conv2d(1, ratio, 3×3, dilation=2) ────
-            # 把每个通道的 w×w 空间响应图当作单通道小图，
-            # 用扩张卷积(dilation=2)提取 ratio 张特征图，感受野 5×5 覆盖全图
-            # 展平得 ratio*w² 维特征
+            # ── Conv Embedding: Grouped Dilated Conv2d ──────────────────────
+            # 使用 groups=dim 的分组卷积，每个通道独立卷积提取 ratio 张特征图
+            # 输入 (B*L, C, w, w) → Conv2d(C, C*ratio, 3×3, groups=C) → (B*L, C*ratio, w, w)
+            # 展平后每个通道 token 得到 ratio*w² 维特征
             d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
             self.d_embed = d_embed
             self.ch_token_embed = nn.Sequential(
-                nn.Conv2d(1, ch_embed_ratio, kernel_size=3, padding=2, dilation=2),
-                nn.BatchNorm2d(ch_embed_ratio),
+                nn.Conv2d(dim, dim * ch_embed_ratio, kernel_size=3, padding=2, dilation=2, groups=dim),
+                nn.LayerNorm([dim * ch_embed_ratio, window_size, window_size]),
             )
             self.ch_q_proj = nn.Linear(d_embed, d_embed)
             self.ch_k_proj = nn.Linear(d_embed, d_embed)
@@ -1008,13 +1009,12 @@ class SpatialChannelLocalContext(nn.Module):
             ch_out = ch_out.reshape(B * L, C, w, w)
 
         else:
-            # ── Conv Embedding: 每个通道当单通道小图 → Conv提特征图 → 展平
-            # (B*L, C, w, w) → (B*L*C, 1, w, w)
-            BLC = B * L * C
-            ch_imgs = spatial_out.reshape(BLC, 1, w, w)
-            # Conv2d(1, ratio, 3×3) → (B*L*C, ratio, w, w)
-            ch_feat = self.ch_token_embed(ch_imgs)
-            # 展平: (B*L*C, ratio, w, w) → (B*L, C, ratio*w²=d_embed)
+            # ── Conv Embedding: 分组卷积提特征 → 展平 → QKV Attention
+            # (B*L, C, w, w) → Conv2d(C, C*ratio, groups=C) → (B*L, C*ratio, w, w)
+            # 使用梯度检查点：不存储 Conv+LayerNorm 中间激活，backward 时重算
+            # 节省约 3GB 显存，代价是该部分 backward 多一次 forward 计算
+            ch_feat = ckpt_fn(self.ch_token_embed, spatial_out, use_reentrant=False)  # (B*L, C*ratio, w, w)
+            # reshape: (B*L, C*ratio, w, w) → (B*L, C, ratio*w²=d_embed)
             ch_embedded = ch_feat.reshape(B * L, C, self.d_embed)
             ch_q = self.ch_q_proj(ch_embedded)
             ch_k = self.ch_k_proj(ch_embedded)
