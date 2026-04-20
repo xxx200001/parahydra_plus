@@ -778,7 +778,7 @@ class SpatialChannelLocalContext(nn.Module):
         self.ch_embed_type = ch_embed_type
         self.softmax_ch = nn.Softmax(dim=-1)
 
-        if ch_embed_ratio > 0 and ch_embed_type == 'linear':
+        if ch_embed_type == 'linear':
             # ── Linear Embedding: Linear(w² → d_embed) ────────────────────
             # 每个通道 token 的 w² 维特征直接线性映射到 d_embed 维
             d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
@@ -793,7 +793,7 @@ class SpatialChannelLocalContext(nn.Module):
             self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
             self.ch_scale = d_embed ** -0.5
 
-        elif ch_embed_ratio > 0 and ch_embed_type == 'conv':
+        else:
             # ── Conv Embedding: Dilated Conv2d(1, ratio, 3×3, dilation=2) ────
             # 把每个通道的 w×w 空间响应图当作单通道小图，
             # 用扩张卷积(dilation=2)提取 ratio 张特征图，感受野 5×5 覆盖全图
@@ -809,14 +809,6 @@ class SpatialChannelLocalContext(nn.Module):
             self.ch_v_proj = nn.Linear(d_embed, d_embed, bias=False)
             self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
             self.ch_scale = d_embed ** -0.5
-
-        else:
-            # ── 不启用 Embedding，QKV 直接在 w² 维操作 ─────────────────────
-            self.d_embed = w2
-            self.ch_q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
-            self.ch_k_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
-            self.ch_v_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
-            self.ch_scale = w2 ** -0.5
 
         # ── 融合与输出（与 LocalContext 一致）─────────────────────────────────
         self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
@@ -981,7 +973,7 @@ class SpatialChannelLocalContext(nn.Module):
         # Token = 每个通道 (C 个 token)，特征 = w² 维空间响应
         # Attention 矩阵始终是 (C, C)，比较通道间的空间响应相似性
         # ══════════════════════════════════════════════════════════════════════
-        if self.ch_embed_ratio > 0 and self.ch_embed_type == 'linear':
+        if self.ch_embed_type == 'linear':
             # ── Linear Embedding: 展平 → Linear升维 → QKV → Attention(C×C) → 降维
             ch_tokens = spatial_out.reshape(B * L, C, w2)  # (B*L, C, w²)
             ch_embedded = self.ch_token_embed(ch_tokens)    # (B*L, C, d_embed)
@@ -994,7 +986,7 @@ class SpatialChannelLocalContext(nn.Module):
             ch_out = self.ch_out_proj(ch_agg)    # (B*L, C, w²)
             ch_out = ch_out.reshape(B * L, C, w, w)
 
-        elif self.ch_embed_ratio > 0 and self.ch_embed_type == 'conv':
+        else:
             # ── Conv Embedding: 每个通道当单通道小图 → Conv提特征图 → 展平
             # (B*L, C, w, w) → (B*L*C, 1, w, w)
             BLC = B * L * C
@@ -1010,19 +1002,6 @@ class SpatialChannelLocalContext(nn.Module):
             ch_attn = self.softmax_ch(ch_attn)  # (B*L, C, C)
             ch_agg = torch.bmm(ch_attn, ch_v)   # (B*L, C, d_embed)
             ch_out = self.ch_out_proj(ch_agg)    # (B*L, C, w²)
-            ch_out = ch_out.reshape(B * L, C, w, w)
-
-        else:
-            # ── 无 Embedding: Conv2d QKV → Attention(C×C) ──────────────────
-            ch_q = self.ch_q_proj(spatial_out)
-            ch_k = self.ch_k_proj(spatial_out)
-            ch_v = self.ch_v_proj(spatial_out)
-            ch_q = ch_q.reshape(B * L, C, w2)
-            ch_k = ch_k.reshape(B * L, C, w2)
-            ch_v = ch_v.reshape(B * L, C, w2)
-            ch_attn = torch.bmm(ch_q, ch_k.transpose(1, 2)) * self.ch_scale
-            ch_attn = self.softmax_ch(ch_attn)
-            ch_out = torch.bmm(ch_attn, ch_v)  # (B*L, C, w²)
             ch_out = ch_out.reshape(B * L, C, w, w)
 
         # ══════════════════════════════════════════════════════════════════════
