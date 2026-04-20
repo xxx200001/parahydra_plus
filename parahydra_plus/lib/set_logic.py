@@ -478,8 +478,8 @@ def parse_args(argv):
                         help="Enable inter-channel local context branch in LocalContext")
     parser.add_argument("--channel_branch_num_heads", type=int, default=2,
                         help="Number of heads in channel branch of LocalContext")
-    parser.add_argument("--ch_embed_ratio", type=int, default=4,
-                        help="Channel embedding ratio in SpatialChannelLocalContext, e.g. 4=4x upscale (d_embed=w²*ratio)")
+    parser.add_argument("--ch_embed_ratio", type=int, default=0,
+                        help="Channel embedding ratio in SpatialChannelLocalContext, 0=no embedding, 2/4/8=upscale ratio")
     parser.add_argument("--ch_embed_type", type=str, default="linear",
                         choices=["linear", "conv"],
                         help="Channel embedding type: 'linear'=Linear projection, 'conv'=Conv2d multi-feature-map")

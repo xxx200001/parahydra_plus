@@ -778,19 +778,29 @@ class SpatialChannelLocalContext(nn.Module):
         self.ch_embed_type = ch_embed_type
         self.softmax_ch = nn.Softmax(dim=-1)
 
-        if ch_embed_type == 'linear':
+        if ch_embed_ratio == 0:
+            # ── 不启用 Embedding: 直接在 w² 维做 per-token QKV ─────────────
+            # 每个通道 token 的 w² 维特征直接做 Linear QKV 投影
+            # Attention 矩阵 (C, C)，不做任何升维
+            self.d_embed = w2
+            self.ch_q_proj = nn.Linear(w2, w2)
+            self.ch_k_proj = nn.Linear(w2, w2)
+            self.ch_v_proj = nn.Linear(w2, w2)
+            self.ch_scale = w2 ** -0.5
+
+        elif ch_embed_type == 'linear':
             # ── Linear Embedding: Linear(w² → d_embed) ────────────────────
             # 每个通道 token 的 w² 维特征直接线性映射到 d_embed 维
             d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
             self.d_embed = d_embed
             self.ch_token_embed = nn.Sequential(
-                nn.Linear(w2, d_embed, bias=False),
+                nn.Linear(w2, d_embed),
                 nn.LayerNorm(d_embed),
             )
-            self.ch_q_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_k_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_v_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
+            self.ch_q_proj = nn.Linear(d_embed, d_embed)
+            self.ch_k_proj = nn.Linear(d_embed, d_embed)
+            self.ch_v_proj = nn.Linear(d_embed, d_embed)
+            self.ch_out_proj = nn.Linear(d_embed, w2)
             self.ch_scale = d_embed ** -0.5
 
         else:
@@ -801,13 +811,13 @@ class SpatialChannelLocalContext(nn.Module):
             d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
             self.d_embed = d_embed
             self.ch_token_embed = nn.Sequential(
-                nn.Conv2d(1, ch_embed_ratio, kernel_size=3, padding=2, dilation=2, bias=False),
+                nn.Conv2d(1, ch_embed_ratio, kernel_size=3, padding=2, dilation=2),
                 nn.BatchNorm2d(ch_embed_ratio),
             )
-            self.ch_q_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_k_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_v_proj = nn.Linear(d_embed, d_embed, bias=False)
-            self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
+            self.ch_q_proj = nn.Linear(d_embed, d_embed)
+            self.ch_k_proj = nn.Linear(d_embed, d_embed)
+            self.ch_v_proj = nn.Linear(d_embed, d_embed)
+            self.ch_out_proj = nn.Linear(d_embed, w2)
             self.ch_scale = d_embed ** -0.5
 
         # ── 融合与输出（与 LocalContext 一致）─────────────────────────────────
@@ -973,7 +983,18 @@ class SpatialChannelLocalContext(nn.Module):
         # Token = 每个通道 (C 个 token)，特征 = w² 维空间响应
         # Attention 矩阵始终是 (C, C)，比较通道间的空间响应相似性
         # ══════════════════════════════════════════════════════════════════════
-        if self.ch_embed_type == 'linear':
+        if self.ch_embed_ratio == 0:
+            # ── 不启用 Embedding: 展平 → per-token Linear QKV → Attention(C×C)
+            ch_tokens = spatial_out.reshape(B * L, C, w2)  # (B*L, C, w²)
+            ch_q = self.ch_q_proj(ch_tokens)
+            ch_k = self.ch_k_proj(ch_tokens)
+            ch_v = self.ch_v_proj(ch_tokens)
+            ch_attn = torch.bmm(ch_q, ch_k.transpose(1, 2)) * self.ch_scale
+            ch_attn = self.softmax_ch(ch_attn)  # (B*L, C, C)
+            ch_out = torch.bmm(ch_attn, ch_v)   # (B*L, C, w²)
+            ch_out = ch_out.reshape(B * L, C, w, w)
+
+        elif self.ch_embed_type == 'linear':
             # ── Linear Embedding: 展平 → Linear升维 → QKV → Attention(C×C) → 降维
             ch_tokens = spatial_out.reshape(B * L, C, w2)  # (B*L, C, w²)
             ch_embedded = self.ch_token_embed(ch_tokens)    # (B*L, C, d_embed)
