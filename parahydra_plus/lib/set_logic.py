@@ -115,7 +115,7 @@ def set_model(args):
         net = ParaHydra_plus(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, skff_type=args.skff_type, slice_sizes=slice_sizes,
                              channel_context = args.channel_context, local_context = args.local_context,
                              enable_channel_branch=args.enable_channel_branch, channel_branch_num_heads=args.channel_branch_num_heads,
-                             enable_spatial_map=args.enable_spatial_map, sc_concat_mode=args.sc_concat_mode)
+                             sc_concat_mode=args.sc_concat_mode, ch_embed_ratio=args.ch_embed_ratio, ch_embed_type=args.ch_embed_type)
     elif args.model_name == "LDMIC":
         net = LDMIC(N=args.N, M=args.M, num_camera=args.num_camera, entropy_model=args.entropy_model, slice_sizes=slice_sizes)
     elif args.model_name == "LDMIC_checkboard":
@@ -478,8 +478,11 @@ def parse_args(argv):
                         help="Enable inter-channel local context branch in LocalContext")
     parser.add_argument("--channel_branch_num_heads", type=int, default=2,
                         help="Number of heads in channel branch of LocalContext")
-    parser.add_argument("--enable_spatial_map", type=str2bool, default=False,
-                        help="Enable w^2->w^2 spatial mapping in SpatialChannelLocalContext")
+    parser.add_argument("--ch_embed_ratio", type=int, default=0,
+                        help="Channel embedding ratio in SpatialChannelLocalContext, 0=disabled, 4=4x upscale")
+    parser.add_argument("--ch_embed_type", type=str, default="linear",
+                        choices=["linear", "conv"],
+                        help="Channel embedding type: 'linear'=Linear projection, 'conv'=Conv2d multi-feature-map")
     parser.add_argument("--sc_concat_mode", type=str2bool, default=False,
                         help="Enable dual-path output in SpatialChannelLocalContext: "
                              "spatial(2C) + SC(C) concatenated instead of internal fusion")

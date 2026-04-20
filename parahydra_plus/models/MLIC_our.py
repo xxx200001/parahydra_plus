@@ -113,11 +113,12 @@ class MLIC_our(CompressionModel):
                 for i in range(self.slice_num)
             )
         elif lc_type == 'SpatialChannelLocalContext':
-            enable_spatial_map = kwargs.get("enable_spatial_map", False)
             self.sc_concat_mode = kwargs.get("sc_concat_mode", False)
-            print(f'Using SpatialChannelLocalContext (serial spatial + channel within windows, sc_concat_mode={self.sc_concat_mode})')
+            ch_embed_ratio = kwargs.get("ch_embed_ratio", 0)
+            ch_embed_type = kwargs.get("ch_embed_type", "linear")
+            print(f'Using SpatialChannelLocalContext (sc_concat_mode={self.sc_concat_mode}, ch_embed_ratio={ch_embed_ratio}, ch_embed_type={ch_embed_type})')
             self.local_context = nn.ModuleList(
-                SpatialChannelLocalContext(dim=slice_sizes[i], enable_spatial_map=enable_spatial_map, sc_concat_mode=self.sc_concat_mode)
+                SpatialChannelLocalContext(dim=slice_sizes[i], sc_concat_mode=self.sc_concat_mode, ch_embed_ratio=ch_embed_ratio, ch_embed_type=ch_embed_type)
                 for i in range(self.slice_num)
             )
         else:

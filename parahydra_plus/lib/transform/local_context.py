@@ -728,7 +728,9 @@ class SpatialChannelLocalContext(nn.Module):
                  num_heads=2,
                  qkv_bias=True,
                  qk_scale=None,
-                 sc_concat_mode=False
+                 sc_concat_mode=False,
+                 ch_embed_ratio=0,
+                 ch_embed_type='linear'
                  ) -> None:
         """
         参数:
@@ -738,8 +740,9 @@ class SpatialChannelLocalContext(nn.Module):
             num_heads: spatial attention 的注意力头数
             qkv_bias: QKV 投影是否使用偏置
             qk_scale: QK 点积的缩放因子
-            enable_spatial_map: 是否开启 spatial 映射层，在 spatial attention 之后、
-                                channel attention 之前对 w² 维窗口向量做 w²→w² 映射
+            sc_concat_mode: 是否启用双路输出拼接模式
+            ch_embed_ratio: channel embedding 升维倍数，0=不启用，4=升4倍
+            ch_embed_type: embedding 方式，'linear'=Linear升维，'conv'=Conv2d多特征图展平
         """
         super().__init__()
         self.H = -1
@@ -770,35 +773,50 @@ class SpatialChannelLocalContext(nn.Module):
         self.attn_mask = None
 
         # ── Channel Attention 组件 ─────────────────────────────────────────────
-        self.ch_scale = (window_size * window_size) ** -0.5
+        w2 = window_size * window_size   # w²=25
+        self.ch_embed_ratio = ch_embed_ratio
+        self.ch_embed_type = ch_embed_type
         self.softmax_ch = nn.Softmax(dim=-1)
 
-        # ── Channel Token Embedding (Conv2d 升维) ─────────────────────────────
-        # 把 C 通道升到 C*4，丰富每个 channel token 的语义信息
-        # Conv2d(C, C*4, 1×1): 保留 w×w 空间结构，跨通道混合 + 升维
-        ch_embed_dim = dim * 4
-        self.ch_embed_dim = ch_embed_dim
-        self.ch_token_embed = nn.Sequential(
-            nn.Conv2d(dim, ch_embed_dim, kernel_size=1, bias=False),
-            nn.BatchNorm2d(ch_embed_dim),
-        )
+        if ch_embed_ratio > 0 and ch_embed_type == 'linear':
+            # ── Linear Embedding: Linear(w² → d_embed) ────────────────────
+            # 每个通道 token 的 w² 维特征直接线性映射到 d_embed 维
+            d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
+            self.d_embed = d_embed
+            self.ch_token_embed = nn.Sequential(
+                nn.Linear(w2, d_embed, bias=False),
+                nn.LayerNorm(d_embed),
+            )
+            self.ch_q_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_k_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_v_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
+            self.ch_scale = d_embed ** -0.5
 
-        # ── Channel QKV 投影（在升维后的 C*4 空间操作）──────────────────────────
-        # Conv2d(C*4, C*4, 1): 在升维后的空间做 QKV 投影
-        self.ch_q_proj = nn.Conv2d(ch_embed_dim, ch_embed_dim, kernel_size=1, bias=False)
-        self.ch_k_proj = nn.Conv2d(ch_embed_dim, ch_embed_dim, kernel_size=1, bias=False)
-        self.ch_v_proj = nn.Conv2d(ch_embed_dim, ch_embed_dim, kernel_size=1, bias=False)
+        elif ch_embed_ratio > 0 and ch_embed_type == 'conv':
+            # ── Conv Embedding: Dilated Conv2d(1, ratio, 3×3, dilation=2) ────
+            # 把每个通道的 w×w 空间响应图当作单通道小图，
+            # 用扩张卷积(dilation=2)提取 ratio 张特征图，感受野 5×5 覆盖全图
+            # 展平得 ratio*w² 维特征
+            d_embed = w2 * ch_embed_ratio   # 25 * 4 = 100
+            self.d_embed = d_embed
+            self.ch_token_embed = nn.Sequential(
+                nn.Conv2d(1, ch_embed_ratio, kernel_size=3, padding=2, dilation=2, bias=False),
+                nn.BatchNorm2d(ch_embed_ratio),
+            )
+            self.ch_q_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_k_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_v_proj = nn.Linear(d_embed, d_embed, bias=False)
+            self.ch_out_proj = nn.Linear(d_embed, w2, bias=False)
+            self.ch_scale = d_embed ** -0.5
 
-        # ── Channel 输出降维 ───────────────────────────────────────────────────
-        # 聚合后从 C*4 降回 C，送入后续 fusion
-        self.ch_out_proj = nn.Conv2d(ch_embed_dim, dim, kernel_size=1, bias=False)
-
-        # ── Spatial 映射层（可选）─────────────────────────────────────────────
-        # 在 spatial attention 之后、channel attention 之前，对每个窗口的 w² 维空间向量做一次 w²→w² 线性映射
-        # spatial_flat 形状: (B*L, C, w²)，对通道维度保持不变，只对 w² 做映射
-        self.enable_spatial_map = enable_spatial_map
-        if self.enable_spatial_map:
-            self.spatial_map = nn.Linear(window_size * window_size , window_size * window_size)
+        else:
+            # ── 不启用 Embedding，QKV 直接在 w² 维操作 ─────────────────────
+            self.d_embed = w2
+            self.ch_q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+            self.ch_k_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+            self.ch_v_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+            self.ch_scale = w2 ** -0.5
 
         # ── 融合与输出（与 LocalContext 一致）─────────────────────────────────
         self.fusion = nn.Conv2d(dim, dim * 2, kernel_size=window_size)
@@ -958,36 +976,54 @@ class SpatialChannelLocalContext(nn.Module):
         ).contiguous()
         # spatial_out: (B*L, C, w, w) — 窗口级 spatial 输出
 
-        # ── Step 4b: Conv2d Embedding 升维 ────────────────────────────────────
-        # (B*L, C, w, w) → Conv2d(C, C*4, 1) + BN → (B*L, C*4, w, w)
-        ch_embedded = self.ch_token_embed(spatial_out)
-        C4 = self.ch_embed_dim  # C*4
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 4: Channel Attention (窗口内, 在 spatial 输出上)
+        # Token = 每个通道 (C 个 token)，特征 = w² 维空间响应
+        # Attention 矩阵始终是 (C, C)，比较通道间的空间响应相似性
+        # ══════════════════════════════════════════════════════════════════════
+        if self.ch_embed_ratio > 0 and self.ch_embed_type == 'linear':
+            # ── Linear Embedding: 展平 → Linear升维 → QKV → Attention(C×C) → 降维
+            ch_tokens = spatial_out.reshape(B * L, C, w2)  # (B*L, C, w²)
+            ch_embedded = self.ch_token_embed(ch_tokens)    # (B*L, C, d_embed)
+            ch_q = self.ch_q_proj(ch_embedded)
+            ch_k = self.ch_k_proj(ch_embedded)
+            ch_v = self.ch_v_proj(ch_embedded)
+            ch_attn = torch.bmm(ch_q, ch_k.transpose(1, 2)) * self.ch_scale
+            ch_attn = self.softmax_ch(ch_attn)  # (B*L, C, C)
+            ch_agg = torch.bmm(ch_attn, ch_v)   # (B*L, C, d_embed)
+            ch_out = self.ch_out_proj(ch_agg)    # (B*L, C, w²)
+            ch_out = ch_out.reshape(B * L, C, w, w)
 
-        # ── Step 4c: QKV 投影（在 C*4 空间）─────────────────────────────────────
-        # Conv2d(C*4, C*4, 1): 在升维后的空间做 QKV
-        ch_q = self.ch_q_proj(ch_embedded)  # (B*L, C*4, w, w)
-        ch_k = self.ch_k_proj(ch_embedded)
-        ch_v = self.ch_v_proj(ch_embedded)
+        elif self.ch_embed_ratio > 0 and self.ch_embed_type == 'conv':
+            # ── Conv Embedding: 每个通道当单通道小图 → Conv提特征图 → 展平
+            # (B*L, C, w, w) → (B*L*C, 1, w, w)
+            BLC = B * L * C
+            ch_imgs = spatial_out.reshape(BLC, 1, w, w)
+            # Conv2d(1, ratio, 3×3) → (B*L*C, ratio, w, w)
+            ch_feat = self.ch_token_embed(ch_imgs)
+            # 展平: (B*L*C, ratio, w, w) → (B*L, C, ratio*w²=d_embed)
+            ch_embedded = ch_feat.reshape(B * L, C, self.d_embed)
+            ch_q = self.ch_q_proj(ch_embedded)
+            ch_k = self.ch_k_proj(ch_embedded)
+            ch_v = self.ch_v_proj(ch_embedded)
+            ch_attn = torch.bmm(ch_q, ch_k.transpose(1, 2)) * self.ch_scale
+            ch_attn = self.softmax_ch(ch_attn)  # (B*L, C, C)
+            ch_agg = torch.bmm(ch_attn, ch_v)   # (B*L, C, d_embed)
+            ch_out = self.ch_out_proj(ch_agg)    # (B*L, C, w²)
+            ch_out = ch_out.reshape(B * L, C, w, w)
 
-        # 展平空间维: (B*L, C*4, w, w) → (B*L, C*4, w²)
-        ch_q = ch_q.reshape(B * L, C4, w2)
-        ch_k = ch_k.reshape(B * L, C4, w2)
-        ch_v = ch_v.reshape(B * L, C4, w2)
-
-        # ── Step 4d: Channel Attention ────────────────────────────────────────
-        # A = softmax(Q @ K^T / sqrt(w²)), shape (B*L, C*4, C*4)
-        # 在 C*4=100 维的通道空间中计算注意力
-        ch_attn = torch.bmm(
-            ch_q, ch_k.transpose(1, 2)
-        ) * self.ch_scale  # (B*L, C*4, C*4)
-        ch_attn = self.softmax_ch(ch_attn)
-
-        # ── Step 4e: 聚合 + 降维 ─────────────────────────────────────────────
-        ch_out = torch.bmm(ch_attn, ch_v)  # (B*L, C*4, w²)
-        ch_out = ch_out.reshape(B * L, C4, w, w)  # (B*L, C*4, w, w)
-
-        # Conv2d(C*4, C, 1): 降维回 C，送入 fusion
-        ch_out = self.ch_out_proj(ch_out)  # (B*L, C, w, w)
+        else:
+            # ── 无 Embedding: Conv2d QKV → Attention(C×C) ──────────────────
+            ch_q = self.ch_q_proj(spatial_out)
+            ch_k = self.ch_k_proj(spatial_out)
+            ch_v = self.ch_v_proj(spatial_out)
+            ch_q = ch_q.reshape(B * L, C, w2)
+            ch_k = ch_k.reshape(B * L, C, w2)
+            ch_v = ch_v.reshape(B * L, C, w2)
+            ch_attn = torch.bmm(ch_q, ch_k.transpose(1, 2)) * self.ch_scale
+            ch_attn = self.softmax_ch(ch_attn)
+            ch_out = torch.bmm(ch_attn, ch_v)  # (B*L, C, w²)
+            ch_out = ch_out.reshape(B * L, C, w, w)
 
         # ══════════════════════════════════════════════════════════════════════
         # Step 5: Conv 融合 + Proj + MLP
