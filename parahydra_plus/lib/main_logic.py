@@ -409,6 +409,27 @@ def main_logic(args, command_str=None):
             best_loss = float("inf")
             print('Reset best loss to inf.')
 
+        if(args.reset_lr):
+            # 将 optimizer 的学习率重置为命令行传入的 --learning_rate
+            new_lr = args.learning_rate
+            for pg in optimizer.param_groups:
+                pg['lr'] = new_lr
+            if aux_optimizer is not None:
+                for pg in aux_optimizer.param_groups:
+                    pg['lr'] = new_lr
+            # 重建 lr_scheduler，使其基于新的学习率工作
+            lr_scheduler, lr_scheduler_aux = set_LrScheduler(
+                optimizer,
+                aux_optimizer=aux_optimizer,
+                warmup_strategy=args.lr_warmup_strategy,
+                scale_factor=args.lr_scale_factor,
+                warmup_steps=args.warmup_steps,
+                decay_strategy="step",
+                con_decay_epoch=args.con_decay_epoch,
+                decay_factor=args.lr_decay_factor,
+            )
+            print(f'Reset learning rate to {new_lr}, lr_scheduler recreated.')
+
     metric_dB_name, metric_name = set_metric(args) 
     #* 设置评价函数
 
