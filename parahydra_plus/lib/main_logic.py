@@ -411,12 +411,16 @@ def main_logic(args, command_str=None):
 
         if(args.reset_lr):
             # 将 optimizer 的学习率重置为命令行传入的 --learning_rate
+            # 必须同时重置 initial_lr，否则新建的 lr_scheduler 会从 initial_lr（checkpoint 残留值）
+            # 而非当前 lr 来计算 base_lrs，导致 lr 被覆盖回旧值
             new_lr = args.learning_rate
             for pg in optimizer.param_groups:
                 pg['lr'] = new_lr
+                pg['initial_lr'] = new_lr
             if aux_optimizer is not None:
                 for pg in aux_optimizer.param_groups:
                     pg['lr'] = new_lr
+                    pg['initial_lr'] = new_lr
             # 重建 lr_scheduler，使其基于新的学习率工作
             lr_scheduler, lr_scheduler_aux = set_LrScheduler(
                 optimizer,
