@@ -448,6 +448,9 @@ def main_logic(args, command_str=None):
     else:
         init_debugger(enabled=False)  # 创建一个禁用的 debugger，避免后续代码报错
 
+    best_train_psnr = float("-inf")
+    best_test_psnr = float("-inf")
+
     for epoch in range(last_epoch, args.epochs):
 
         print('')
@@ -464,6 +467,7 @@ def main_logic(args, command_str=None):
         print(f'train_loss: {train_loss["loss"]}, RDloss:{ train_loss["rd_loss"]}, {metric_dB_name}: {train_loss[metric_dB_name]},bpp_loss: {train_loss["bpp_loss"]}, \
             {metric_name}: {train_loss[metric_name]},aux_loss: {train_loss["aux_loss"]}, Learning_rate: {current_lr}, clip_max_norm: {mygradient_scheduler.clip_max_norm:.2f}')
         loss = train_loss["loss"]
+        best_train_psnr = max(best_train_psnr, train_loss[metric_dB_name])
         lr_scheduler.step()
         lr_scheduler_aux.step()        
         is_best = False
@@ -478,10 +482,13 @@ def main_logic(args, command_str=None):
                 is_best = loss < best_loss
                 best_loss = min(loss, best_loss)                
                 
+                best_test_psnr = max(best_test_psnr, val_loss[metric_dB_name])
+
                 if(args.use_swanlab):
                     swanlab.log({ 
                         "test": {"loss": val_loss["loss"], "RDloss": val_loss["rd_loss"],metric_name: val_loss[metric_name], "bpp_loss": val_loss["bpp_loss"],
-                        "aux_loss": val_loss["aux_loss"], metric_dB_name: val_loss[metric_dB_name], "best_loss" : best_loss}
+                        "aux_loss": val_loss["aux_loss"], metric_dB_name: val_loss[metric_dB_name], "best_loss" : best_loss,
+                        f"best_{metric_dB_name}": best_test_psnr}
                         })                    
                 print(f'test_loss: {val_loss["loss"]}, RDloss:{ val_loss["rd_loss"]},{metric_dB_name}: {val_loss[metric_dB_name]}, bpp_loss: {val_loss["bpp_loss"]},\
                     {metric_name}: {val_loss[metric_name]}, aux_loss: {val_loss["aux_loss"]}, best_loss: {best_loss}')
@@ -495,6 +502,7 @@ def main_logic(args, command_str=None):
                         "aux_loss": train_loss["aux_loss"], metric_dB_name: train_loss[metric_dB_name], 
                         "Learning rate" : current_lr, "best_loss": best_loss,
                         "clip_max_norm": mygradient_scheduler.clip_max_norm,
+                        f"best_{metric_dB_name}": best_train_psnr,
                         }, }
             )            
         if args.save:
